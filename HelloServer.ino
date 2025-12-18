@@ -7,7 +7,8 @@
 #include <IRrecv.h>
 #include <IRsend.h>
 #include <IRutils.h>
-#include <WebSocketsServer.h>
+#include <LittleFS.h>
+#include <ArduinoJson.h>
 
 #ifndef STASSID
 #define STASSID "Davi"
@@ -54,13 +55,10 @@ const char* password = STAPSK;
 
 // Web server
 ESP8266WebServer server(80);
-// WebSocket server on port 81
-WebSocketsServer webSocket(81);
 // SPI hardware interface
 MD_MAX72XX mx = MD_MAX72XX(HARDWARE_TYPE, CS_PIN, MAX_DEVICES);
 // Infrared receiver
 IRrecv irReceiver(PIN_IR_RECV);
-decode_results irResults;
 
 // Infrared emitter
 IRsend irSender(PIN_IR_SEND);
@@ -70,6 +68,11 @@ String lastIRProtocol = "";
 String lastIRCode = "";
 uint16_t lastIRBits = 0;
 unsigned long lastIRTimestamp = 0;
+
+// IR commands storage file path
+const char* IR_COMMANDS_FILE = "/ir_commands.json";
+const uint8_t MAX_IR_COMMANDS = 10;
+const uint8_t MAX_DESCRIPTION_LENGTH = 32;
 
 void scrollDataSink(uint8_t dev, MD_MAX72XX::transformType_t t, uint8_t col)
 // Callback function for data that is being scrolled off the display
@@ -256,8 +259,80 @@ void updateJetColorAnimation() {
   }
 }
 
+// Prints WiFi status every 5 seconds (call from loop)
+void printWiFiStatus() {
+  static uint32_t prevTime = 0;
+  const uint32_t interval = 5000;
+
+  if (millis() - prevTime >= interval) {
+    prevTime = millis();
+    Serial.print("WiFi Status: ");
+    if (WiFi.status() == WL_CONNECTED) {
+      Serial.print("Connected | IP: ");
+      Serial.println(WiFi.localIP());
+    } else {
+      Serial.println("Disconnected");
+    }
+  }
+}
+
+// Attempts to reconnect to WiFi when disconnected (call from loop)
+// Non-blocking: uses state machine to avoid freezing the main loop
+void checkWiFiReconnect() {
+  static uint32_t lastAttemptTime = 0;
+  static uint8_t reconnectAttempts = 0;
+  static bool wasConnected = true;
+  const uint32_t reconnectInterval = 10000;  // Wait 10 seconds between attempts
+  const uint8_t maxAttempts = 5;  // Max attempts before longer delay
+
+  if (WiFi.status() == WL_CONNECTED) {
+    // Connected - reset state
+    if (!wasConnected) {
+      Serial.println("WiFi reconnected successfully!");
+      Serial.print("IP address: ");
+      Serial.println(WiFi.localIP());
+      // Restart mDNS after reconnection
+      MDNS.begin("esp8266");
+    }
+    wasConnected = true;
+    reconnectAttempts = 0;
+    return;
+  }
+
+  // WiFi is disconnected
+  if (wasConnected) {
+    Serial.println("WiFi connection lost! Starting reconnection...");
+    wasConnected = false;
+    lastAttemptTime = 0;  // Trigger immediate first attempt
+  }
+
+  // Check if it's time for a reconnect attempt
+  uint32_t currentInterval = reconnectInterval;
+  if (reconnectAttempts >= maxAttempts) {
+    currentInterval = 60000;  // Wait 1 minute after max attempts
+  }
+
+  if (millis() - lastAttemptTime >= currentInterval) {
+    lastAttemptTime = millis();
+    reconnectAttempts++;
+
+    Serial.print("WiFi reconnect attempt ");
+    Serial.print(reconnectAttempts);
+    Serial.println("...");
+
+    WiFi.disconnect();
+    WiFi.begin(ssid, password);
+
+    if (reconnectAttempts >= maxAttempts) {
+      Serial.println("Max reconnect attempts reached. Waiting 1 minute before retry.");
+      reconnectAttempts = 0;  // Reset counter for next cycle
+    }
+  }
+}
+
 // Reads and processes infrared remote control signals (call from loop)
 void handleIRReceiver() {
+  decode_results irResults;
   if (irReceiver.decode(&irResults)) {
     // Store last received IR command
     lastIRProtocol = typeToString(irResults.decode_type);
@@ -277,14 +352,22 @@ void handleIRReceiver() {
     Serial.println("=========================================");
     Serial.println();
 
-    // Broadcast to WebSocket clients
-    String json = "{\"protocol\":\"" + lastIRProtocol + "\",";
-    json += "\"code\":\"" + lastIRCode + "\",";
-    json += "\"bits\":" + String(lastIRBits) + "}";
-    webSocket.broadcastTXT(json);
-
     irReceiver.resume();  // Prepare to receive next signal
   }
+}
+
+// HTTP endpoint to get last IR data (for polling)
+void handleIRLastData() {
+  String json;
+  if (lastIRTimestamp > 0) {
+    json = "{\"protocol\":\"" + lastIRProtocol + "\",";
+    json += "\"code\":\"" + lastIRCode + "\",";
+    json += "\"bits\":" + String(lastIRBits) + ",";
+    json += "\"timestamp\":" + String(lastIRTimestamp) + "}";
+  } else {
+    json = "{\"protocol\":null,\"code\":null,\"bits\":0,\"timestamp\":0}";
+  }
+  server.send(200, "application/json", json);
 }
 
 // Transmits an infrared code using the specified protocol
@@ -307,70 +390,206 @@ void sendIRCode(decode_type_t protocol, uint64_t code, uint16_t bits) {
   Serial.println();
 }
 
-// Decreases the LG air conditioner temperature
-void decreaseACTemperature() {
-  sendIRCode(LG2, 0x8808956, 28);
+// Loads IR commands from LittleFS JSON file
+// Returns a JSON document with the commands array
+JsonDocument loadIRCommands() {
+  JsonDocument doc;
+
+  if (!LittleFS.exists(IR_COMMANDS_FILE)) {
+    // Create empty array with 10 null slots
+    JsonArray commands = doc["commands"].to<JsonArray>();
+    for (int i = 0; i < MAX_IR_COMMANDS; i++) {
+      commands.add(nullptr);
+    }
+    return doc;
+  }
+
+  File file = LittleFS.open(IR_COMMANDS_FILE, "r");
+  if (!file) {
+    Serial.println("Failed to open IR commands file");
+    JsonArray commands = doc["commands"].to<JsonArray>();
+    for (int i = 0; i < MAX_IR_COMMANDS; i++) {
+      commands.add(nullptr);
+    }
+    return doc;
+  }
+
+  DeserializationError error = deserializeJson(doc, file);
+  file.close();
+
+  if (error) {
+    Serial.print("Failed to parse IR commands file: ");
+    Serial.println(error.c_str());
+    doc.clear();
+    JsonArray commands = doc["commands"].to<JsonArray>();
+    for (int i = 0; i < MAX_IR_COMMANDS; i++) {
+      commands.add(nullptr);
+    }
+  }
+
+  return doc;
 }
 
-// Increases the LG air conditioner temperature
-void increaseACTemperature() {
-  sendIRCode(LG2, 0x8808A57, 28);
+// Saves an IR command to a specific slot (0-9)
+bool saveIRCommand(uint8_t slot, const String& protocol, const String& code, uint16_t bits, const String& description) {
+  if (slot >= MAX_IR_COMMANDS) {
+    return false;
+  }
+
+  JsonDocument doc = loadIRCommands();
+  JsonArray commands = doc["commands"].as<JsonArray>();
+
+  // Create command object
+  JsonDocument cmdDoc;
+  cmdDoc["protocol"] = protocol;
+  cmdDoc["code"] = code;
+  cmdDoc["bits"] = bits;
+
+  // Truncate description to max length
+  String desc = description.substring(0, MAX_DESCRIPTION_LENGTH);
+  cmdDoc["description"] = desc;
+
+  // Replace the slot
+  commands[slot] = cmdDoc;
+
+  // Save to file
+  File file = LittleFS.open(IR_COMMANDS_FILE, "w");
+  if (!file) {
+    Serial.println("Failed to open IR commands file for writing");
+    return false;
+  }
+
+  serializeJson(doc, file);
+  file.close();
+
+  Serial.print("Saved IR command to slot ");
+  Serial.println(slot);
+  return true;
 }
 
-void handleACControl() {
+// Gets the IR commands as JSON string for API response
+String getIRCommandsJSON() {
+  JsonDocument doc = loadIRCommands();
+  String result;
+  serializeJson(doc, result);
+  return result;
+}
+
+// Handles IR control page - lists saved commands and sends them
+void handleIRControl() {
   if (server.method() == HTTP_POST) {
-    if (server.hasArg("action")) {
-      String action = server.arg("action");
-      if (action == "increase") {
-        increaseACTemperature();
-        server.send(200, "text/plain", "Temperatura aumentada");
-      } else if (action == "decrease") {
-        decreaseACTemperature();
-        server.send(200, "text/plain", "Temperatura diminuida");
-      } else {
-        server.send(400, "text/plain", "Acao invalida");
+    // Send IR command from a slot
+    if (server.hasArg("slot")) {
+      int slot = server.arg("slot").toInt();
+      if (slot < 0 || slot >= MAX_IR_COMMANDS) {
+        server.send(400, F("text/plain"), F("Slot invalido"));
+        return;
       }
+
+      JsonDocument doc = loadIRCommands();
+      JsonArray commands = doc["commands"].as<JsonArray>();
+      JsonVariant cmd = commands[slot];
+
+      if (cmd.isNull() || !cmd.containsKey("protocol")) {
+        server.send(400, F("text/plain"), F("Slot vazio"));
+        return;
+      }
+
+      String protocol = cmd["protocol"].as<String>();
+      String codeStr = cmd["code"].as<String>();
+      uint16_t bits = cmd["bits"].as<uint16_t>();
+
+      // Convert hex string to uint64_t (remove 0x prefix if present)
+      if (codeStr.startsWith("0x") || codeStr.startsWith("0X")) {
+        codeStr = codeStr.substring(2);
+      }
+      uint64_t code = strtoull(codeStr.c_str(), NULL, 16);
+
+      // Convert protocol string to decode_type_t
+      decode_type_t protocolType = strToDecodeType(protocol.c_str());
+      if (protocolType == UNKNOWN) {
+        server.send(400, F("text/plain"), F("Protocolo desconhecido"));
+        return;
+      }
+
+      sendIRCode(protocolType, code, bits);
+      server.send(200, F("text/plain"), F("Comando enviado!"));
     } else {
-      server.send(400, "text/plain", "Parametro ausente");
+      server.send(400, F("text/plain"), F("Parametro ausente"));
     }
   } else {
-    String html = "<!DOCTYPE html><html><head>";
-    html += "<meta charset='UTF-8'>";
-    html += "<meta name='viewport' content='width=device-width, initial-scale=1'>";
-    html += "<title>Controle Ar Condicionado</title>";
-    html += "<style>";
-    html += "body { font-family: Arial, sans-serif; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); }";
-    html += ".container { text-align: center; background: white; padding: 40px; border-radius: 15px; box-shadow: 0 4px 20px rgba(0,0,0,0.2); }";
-    html += "h1 { color: #333; margin-bottom: 30px; }";
-    html += ".temp-controls { display: flex; gap: 20px; justify-content: center; margin-bottom: 20px; }";
-    html += ".btn { width: 80px; height: 80px; font-size: 40px; border: none; border-radius: 50%; cursor: pointer; transition: all 0.3s; box-shadow: 0 4px 10px rgba(0,0,0,0.2); }";
-    html += ".btn-up { background: linear-gradient(135deg, #ff6b6b, #ee5a5a); color: white; }";
-    html += ".btn-up:hover { background: linear-gradient(135deg, #ff5252, #e53935); transform: scale(1.1); }";
-    html += ".btn-down { background: linear-gradient(135deg, #4fc3f7, #29b6f6); color: white; }";
-    html += ".btn-down:hover { background: linear-gradient(135deg, #29b6f6, #03a9f4); transform: scale(1.1); }";
-    html += ".btn:active { transform: scale(0.95); }";
-    html += "#result { margin-top: 20px; font-size: 16px; color: #666; min-height: 24px; }";
-    html += ".icon { font-size: 24px; margin-bottom: 10px; }";
-    html += "</style></head><body>";
-    html += "<div class='container'>";
-    html += "<div class='icon'>&#10052;</div>";
-    html += "<h1>Ar Condicionado LG</h1>";
-    html += "<div class='temp-controls'>";
-    html += "<button class='btn btn-down' onclick='sendAction(\"decrease\")' title='Diminuir temperatura'>-</button>";
-    html += "<button class='btn btn-up' onclick='sendAction(\"increase\")' title='Aumentar temperatura'>+</button>";
-    html += "</div>";
-    html += "<p id='result'></p>";
-    html += "</div>";
-    html += "<script>";
-    html += "function sendAction(action) {";
-    html += "  document.getElementById('result').innerText = 'Enviando...';";
-    html += "  fetch('/ac_control', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'action=' + action })";
-    html += "  .then(response => response.text())";
-    html += "  .then(data => { document.getElementById('result').innerText = data; })";
-    html += "  .catch(error => { document.getElementById('result').innerText = 'Erro: ' + error; });";
-    html += "}";
-    html += "</script></body></html>";
-    server.send(200, "text/html", html);
+    // Serve the IR control HTML page using chunked response
+    server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+    server.send(200, F("text/html"), "");
+
+    // HTML head
+    server.sendContent(F("<!DOCTYPE html><html><head><meta charset='UTF-8'>"));
+    server.sendContent(F("<meta name='viewport' content='width=device-width, initial-scale=1'>"));
+    server.sendContent(F("<title>Controle IR</title><style>"));
+    server.sendContent(F("body{font-family:Arial,sans-serif;display:flex;justify-content:center;align-items:center;min-height:100vh;margin:0;padding-top:60px;background:linear-gradient(135deg,#667eea 0%,#764ba2 100%);box-sizing:border-box}"));
+    server.sendContent(F(".navbar{position:fixed;top:0;left:0;right:0;height:50px;background:rgba(255,255,255,.95);box-shadow:0 2px 10px rgba(0,0,0,.1);display:flex;align-items:center;padding:0 20px;z-index:100}"));
+    server.sendContent(F(".nav-home{display:flex;align-items:center;text-decoration:none;color:#667eea;font-weight:700;font-size:15px;gap:6px}.nav-home:hover{color:#764ba2}"));
+    server.sendContent(F(".container{text-align:center;background:#fff;padding:30px;border-radius:15px;box-shadow:0 4px 20px rgba(0,0,0,.2);min-width:320px;max-width:400px}"));
+    server.sendContent(F("h1{color:#333;margin-bottom:20px;font-size:1.4em}.icon{font-size:1.8em;margin-bottom:10px}"));
+    server.sendContent(F(".cmd-list{text-align:left;margin:15px 0}"));
+    server.sendContent(F(".cmd-item{display:flex;align-items:center;justify-content:space-between;padding:12px;margin:8px 0;background:#f8f9fa;border-radius:10px;border:1px solid #eee}"));
+    server.sendContent(F(".cmd-info{flex:1;overflow:hidden}"));
+    server.sendContent(F(".cmd-slot{font-size:12px;color:#888;margin-bottom:2px}"));
+    server.sendContent(F(".cmd-desc{font-size:15px;color:#333;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}"));
+    server.sendContent(F(".cmd-protocol{font-size:11px;color:#667eea;margin-top:2px}"));
+    server.sendContent(F(".send-btn{padding:10px 18px;font-size:14px;background:#4CAF50;color:#fff;border:none;border-radius:8px;cursor:pointer;margin-left:10px;white-space:nowrap}"));
+    server.sendContent(F(".send-btn:hover{background:#45a049}.send-btn:active{transform:scale(0.95)}"));
+    server.sendContent(F(".send-btn:disabled{background:#ccc;cursor:not-allowed}"));
+    server.sendContent(F(".no-cmds{color:#999;font-style:italic;padding:20px}"));
+    server.sendContent(F(".result{margin-top:15px;padding:10px;border-radius:8px;font-size:14px;min-height:20px}"));
+    server.sendContent(F(".result.success{background:#d4edda;color:#155724}.result.error{background:#f8d7da;color:#721c24}"));
+    server.sendContent(F("</style></head><body>"));
+    server.sendContent(F("<nav class='navbar'><a class='nav-home' href='/'>&#127968; Inicio</a></nav>"));
+
+    // Container
+    server.sendContent(F("<div class='container'><div class='icon'>&#128225;</div><h1>Controle IR</h1>"));
+    server.sendContent(F("<div class='cmd-list' id='cmdList'>"));
+
+    // Load and display commands
+    JsonDocument doc = loadIRCommands();
+    JsonArray commands = doc["commands"].as<JsonArray>();
+    bool hasCommands = false;
+
+    for (int i = 0; i < MAX_IR_COMMANDS; i++) {
+      JsonVariant cmd = commands[i];
+      if (!cmd.isNull() && cmd.containsKey("protocol")) {
+        hasCommands = true;
+        String desc = cmd["description"] | "Sem descricao";
+        String protocol = cmd["protocol"].as<String>();
+
+        server.sendContent(F("<div class='cmd-item'><div class='cmd-info'><div class='cmd-slot'>Posicao "));
+        server.sendContent(String(i + 1));
+        server.sendContent(F("</div><div class='cmd-desc'>"));
+        server.sendContent(desc);
+        server.sendContent(F("</div><div class='cmd-protocol'>"));
+        server.sendContent(protocol);
+        server.sendContent(F("</div></div><button class='send-btn' onclick='sendCmd("));
+        server.sendContent(String(i));
+        server.sendContent(F(")'>Enviar</button></div>"));
+      }
+    }
+
+    if (!hasCommands) {
+      server.sendContent(F("<p class='no-cmds'>Nenhum comando salvo.<br>Use o Receptor IR para salvar comandos.</p>"));
+    }
+
+    server.sendContent(F("</div><div class='result' id='result'></div></div>"));
+
+    // JavaScript
+    server.sendContent(F("<script>function sendCmd(slot){var r=document.getElementById('result');"));
+    server.sendContent(F("r.className='result';r.innerText='Enviando...';"));
+    server.sendContent(F("fetch('/ir_control',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'slot='+slot})"));
+    server.sendContent(F(".then(function(res){return res.text().then(function(t){return{ok:res.ok,text:t}})})"));
+    server.sendContent(F(".then(function(d){r.className='result '+(d.ok?'success':'error');r.innerText=d.text})"));
+    server.sendContent(F(".catch(function(e){r.className='result error';r.innerText='Erro: '+e})}</script>"));
+
+    server.sendContent(F("</body></html>"));
+    server.sendContent("");
   }
 }
 
@@ -396,9 +615,9 @@ void handleRoot() {
   html += "<h1>ESP8266 NodeMCU</h1>";
   html += "<p class='subtitle'>Painel de Controle</p>";
 
-  html += "<div class='card'><a href='/ac_control'>";
-  html += "<h2><span class='icon'>&#10052;</span>Ar Condicionado LG</h2>";
-  html += "<p>Controle a temperatura do ar condicionado LG. Aumente ou diminua a temperatura com botoes simples.</p>";
+  html += "<div class='card'><a href='/ir_control'>";
+  html += "<h2><span class='icon'>&#128225;</span>Controle IR</h2>";
+  html += "<p>Envie comandos infravermelhos salvos. Gerencie seus controles remotos de forma simples.</p>";
   html += "</a></div>";
 
   html += "<div class='card'><a href='/pick_color'>";
@@ -484,7 +703,9 @@ void handlePickColor() {
     html += "<meta name='viewport' content='width=device-width, initial-scale=1'>";
     html += "<title>Controle LED RGB</title>";
     html += "<style>";
-    html += "body { font-family: Arial, sans-serif; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); }";
+    html += "body { font-family: Arial, sans-serif; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; padding-top: 60px; background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); box-sizing: border-box; }";
+    html += ".navbar { position: fixed; top: 0; left: 0; right: 0; height: 50px; background: rgba(255,255,255,.95); box-shadow: 0 2px 10px rgba(0,0,0,.1); display: flex; align-items: center; padding: 0 20px; z-index: 100; }";
+    html += ".nav-home { display: flex; align-items: center; text-decoration: none; color: #667eea; font-weight: 700; font-size: 15px; gap: 6px; } .nav-home:hover { color: #764ba2; }";
     html += ".container { text-align: center; background: white; padding: 30px; border-radius: 15px; box-shadow: 0 4px 20px rgba(0,0,0,0.2); max-width: 400px; width: 90%; }";
     html += "h1 { color: #333; margin-bottom: 25px; }";
     html += ".mode-selector { display: flex; justify-content: center; gap: 10px; margin-bottom: 25px; }";
@@ -502,6 +723,7 @@ void handlePickColor() {
     html += "#result { margin-top: 15px; font-size: 16px; color: #666; min-height: 24px; }";
     html += ".current-mode { font-size: 14px; color: #888; margin-bottom: 20px; }";
     html += "</style></head><body>";
+    html += "<nav class='navbar'><a class='nav-home' href='/'>&#127968; Inicio</a></nav>";
     html += "<div class='container'>";
     html += "<h1>Controle LED RGB</h1>";
     html += "<p class='current-mode'>Modo atual: <strong id='currentMode'>" + String(ledMode == 0 ? "Cor Fixa" : "Jet Colormap") + "</strong></p>";
@@ -581,14 +803,17 @@ void handleShowText() {
     html += "<meta name='viewport' content='width=device-width, initial-scale=1'>";
     html += "<title>Show Text</title>";
     html += "<style>";
-    html += "body { font-family: Arial, sans-serif; display: flex; justify-content: center; align-items: center; height: 100vh; margin: 0; background: #f0f0f0; }";
-    html += ".container { text-align: center; background: white; padding: 30px; border-radius: 10px; box-shadow: 0 2px 10px rgba(0,0,0,0.1); }";
+    html += "body { font-family: Arial, sans-serif; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; padding-top: 60px; background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); box-sizing: border-box; }";
+    html += ".navbar { position: fixed; top: 0; left: 0; right: 0; height: 50px; background: rgba(255,255,255,.95); box-shadow: 0 2px 10px rgba(0,0,0,.1); display: flex; align-items: center; padding: 0 20px; z-index: 100; }";
+    html += ".nav-home { display: flex; align-items: center; text-decoration: none; color: #667eea; font-weight: 700; font-size: 15px; gap: 6px; } .nav-home:hover { color: #764ba2; }";
+    html += ".container { text-align: center; background: white; padding: 30px; border-radius: 15px; box-shadow: 0 4px 20px rgba(0,0,0,0.2); }";
     html += "h1 { color: #333; }";
     html += "input[type='text'] { width: 250px; padding: 10px; font-size: 16px; border: 1px solid #ccc; border-radius: 5px; }";
     html += "button { margin-top: 20px; padding: 15px 30px; font-size: 18px; background: #4CAF50; color: white; border: none; border-radius: 5px; cursor: pointer; }";
     html += "button:hover { background: #45a049; }";
     html += "#result { margin-top: 15px; font-size: 16px; color: #666; }";
     html += "</style></head><body>";
+    html += "<nav class='navbar'><a class='nav-home' href='/'>&#127968; Inicio</a></nav>";
     html += "<div class='container'>";
     html += "<h1>Show Text</h1>";
     html += "<input type='text' id='textInput' placeholder='Enter text...'>";
@@ -626,8 +851,10 @@ void handleSetDelay() {
     html += "<meta name='viewport' content='width=device-width, initial-scale=1'>";
     html += "<title>Set Scroll Delay</title>";
     html += "<style>";
-    html += "body { font-family: Arial, sans-serif; display: flex; justify-content: center; align-items: center; height: 100vh; margin: 0; background: #f0f0f0; }";
-    html += ".container { text-align: center; background: white; padding: 30px; border-radius: 10px; box-shadow: 0 2px 10px rgba(0,0,0,0.1); }";
+    html += "body { font-family: Arial, sans-serif; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; padding-top: 60px; background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); box-sizing: border-box; }";
+    html += ".navbar { position: fixed; top: 0; left: 0; right: 0; height: 50px; background: rgba(255,255,255,.95); box-shadow: 0 2px 10px rgba(0,0,0,.1); display: flex; align-items: center; padding: 0 20px; z-index: 100; }";
+    html += ".nav-home { display: flex; align-items: center; text-decoration: none; color: #667eea; font-weight: 700; font-size: 15px; gap: 6px; } .nav-home:hover { color: #764ba2; }";
+    html += ".container { text-align: center; background: white; padding: 30px; border-radius: 15px; box-shadow: 0 4px 20px rgba(0,0,0,0.2); }";
     html += "h1 { color: #333; }";
     html += "input[type='number'] { width: 150px; padding: 10px; font-size: 16px; border: 1px solid #ccc; border-radius: 5px; text-align: center; }";
     html += "button { margin-top: 20px; padding: 15px 30px; font-size: 18px; background: #4CAF50; color: white; border: none; border-radius: 5px; cursor: pointer; }";
@@ -635,6 +862,7 @@ void handleSetDelay() {
     html += "#result { margin-top: 15px; font-size: 16px; color: #666; }";
     html += ".current { margin-bottom: 20px; font-size: 14px; color: #888; }";
     html += "</style></head><body>";
+    html += "<nav class='navbar'><a class='nav-home' href='/'>&#127968; Inicio</a></nav>";
     html += "<div class='container'>";
     html += "<h1>Set Scroll Delay</h1>";
     html += "<p class='current'>Current delay: " + String(scrollDelay) + " ms</p>";
@@ -656,72 +884,196 @@ void handleSetDelay() {
 }
 
 void handleIRReceiverPage() {
-  // Serve the IR receiver HTML page with WebSocket
-  String html = "<!DOCTYPE html><html><head>";
-  html += "<meta charset='UTF-8'>";
-  html += "<meta name='viewport' content='width=device-width, initial-scale=1'>";
-  html += "<title>Receptor IR</title>";
-  html += "<style>";
-  html += "body { font-family: Arial, sans-serif; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); }";
-  html += ".container { text-align: center; background: white; padding: 40px; border-radius: 15px; box-shadow: 0 4px 20px rgba(0,0,0,0.2); min-width: 350px; }";
-  html += "h1 { color: #333; margin-bottom: 10px; }";
-  html += ".ir-data { background: #f8f9fa; border-radius: 10px; padding: 25px; margin: 20px 0; }";
-  html += ".ir-field { display: flex; justify-content: space-between; padding: 12px 0; border-bottom: 1px solid #eee; }";
-  html += ".ir-field:last-child { border-bottom: none; }";
-  html += ".ir-label { color: #666; font-weight: bold; }";
-  html += ".ir-value { color: #333; font-family: 'Courier New', monospace; font-size: 1.1em; }";
-  html += ".ir-code { color: #667eea; font-size: 1.3em; font-weight: bold; }";
-  html += ".no-signal { color: #999; font-style: italic; }";
-  html += ".status { display: flex; align-items: center; justify-content: center; gap: 10px; margin-bottom: 20px; }";
-  html += ".status-dot { width: 12px; height: 12px; border-radius: 50%; background: #ccc; }";
-  html += ".status-dot.connected { background: #4CAF50; animation: pulse 1.5s infinite; }";
-  html += ".status-dot.disconnected { background: #f44336; }";
-  html += "@keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.5; } }";
-  html += ".status-text { font-size: 14px; }";
-  html += ".icon { font-size: 2em; margin-bottom: 15px; }";
-  html += ".flash { animation: flash 0.3s; }";
-  html += "@keyframes flash { 0%, 100% { background: #f8f9fa; } 50% { background: #e3f2fd; } }";
-  html += "</style></head><body>";
-  html += "<div class='container'>";
-  html += "<div class='icon'>&#128225;</div>";
-  html += "<h1>Receptor Infravermelho</h1>";
-  html += "<div class='status'><div class='status-dot' id='statusDot'></div><span class='status-text' id='statusText'>Conectando...</span></div>";
-  html += "<div class='ir-data' id='irData'>";
-  html += "<p class='no-signal'>Aguardando sinal IR...</p>";
-  html += "</div>";
-  html += "</div>";
+  // Serve the IR receiver HTML page with WebSocket and save wizard
+  // Using chunked response to avoid RAM exhaustion
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, "text/html", "");
 
-  // JavaScript for WebSocket
-  html += "<script>";
-  html += "var ws;";
-  html += "var reconnectInterval;";
-  html += "function connect() {";
-  html += "  ws = new WebSocket('ws://' + location.hostname + ':81/');";
-  html += "  ws.onopen = function() {";
-  html += "    document.getElementById('statusDot').className = 'status-dot connected';";
-  html += "    document.getElementById('statusText').innerText = 'Aguardando sinais IR...';";
-  html += "    if (reconnectInterval) { clearInterval(reconnectInterval); reconnectInterval = null; }";
-  html += "  };";
-  html += "  ws.onclose = function() {";
-  html += "    document.getElementById('statusDot').className = 'status-dot disconnected';";
-  html += "    document.getElementById('statusText').innerText = 'Desconectado. Reconectando...';";
-  html += "    if (!reconnectInterval) { reconnectInterval = setInterval(connect, 3000); }";
-  html += "  };";
-  html += "  ws.onmessage = function(event) {";
-  html += "    var data = JSON.parse(event.data);";
-  html += "    var irData = document.getElementById('irData');";
-  html += "    irData.innerHTML = '<div class=\"ir-field\"><span class=\"ir-label\">Protocolo:</span><span class=\"ir-value\">' + data.protocol + '</span></div>';";
-  html += "    irData.innerHTML += '<div class=\"ir-field\"><span class=\"ir-label\">Codigo:</span><span class=\"ir-value ir-code\">0x' + data.code + '</span></div>';";
-  html += "    irData.innerHTML += '<div class=\"ir-field\"><span class=\"ir-label\">Bits:</span><span class=\"ir-value\">' + data.bits + '</span></div>';";
-  html += "    irData.classList.remove('flash');";
-  html += "    void irData.offsetWidth;";
-  html += "    irData.classList.add('flash');";
-  html += "  };";
-  html += "}";
-  html += "connect();";
-  html += "</script></body></html>";
+  // Send HTML in chunks using F() macro to keep strings in flash
+  server.sendContent(F("<!DOCTYPE html><html><head><meta charset='UTF-8'>"));
+  server.sendContent(F("<meta name='viewport' content='width=device-width, initial-scale=1'>"));
+  server.sendContent(F("<title>Receptor IR</title><style>"));
+  server.sendContent(F("body{font-family:Arial,sans-serif;display:flex;justify-content:center;align-items:center;min-height:100vh;margin:0;padding-top:60px;background:linear-gradient(135deg,#667eea 0%,#764ba2 100%);box-sizing:border-box}"));
+  server.sendContent(F(".navbar{position:fixed;top:0;left:0;right:0;height:50px;background:rgba(255,255,255,.95);box-shadow:0 2px 10px rgba(0,0,0,.1);display:flex;align-items:center;padding:0 20px;z-index:100}"));
+  server.sendContent(F(".nav-home{display:flex;align-items:center;text-decoration:none;color:#667eea;font-weight:700;font-size:15px;gap:6px}.nav-home:hover{color:#764ba2}"));
+  server.sendContent(F(".container{text-align:center;background:#fff;padding:30px;border-radius:15px;box-shadow:0 4px 20px rgba(0,0,0,.2);min-width:320px;max-width:400px}"));
+  server.sendContent(F("h1{color:#333;margin-bottom:10px;font-size:1.4em}"));
+  server.sendContent(F(".ir-data{background:#f8f9fa;border-radius:10px;padding:20px;margin:15px 0}"));
+  server.sendContent(F(".ir-field{display:flex;justify-content:space-between;padding:10px 0;border-bottom:1px solid #eee}"));
+  server.sendContent(F(".ir-field:last-child{border-bottom:none}.ir-label{color:#666;font-weight:700}"));
+  server.sendContent(F(".ir-value{color:#333;font-family:monospace;font-size:1.1em}.ir-code{color:#667eea;font-size:1.2em;font-weight:700}"));
+  server.sendContent(F(".no-signal{color:#999;font-style:italic}"));
+  server.sendContent(F(".status{display:flex;align-items:center;justify-content:center;gap:8px;margin-bottom:15px}"));
+  server.sendContent(F(".status-dot{width:10px;height:10px;border-radius:50%;background:#ccc}"));
+  server.sendContent(F(".status-dot.connected{background:#4CAF50;animation:pulse 1.5s infinite}"));
+  server.sendContent(F(".status-dot.disconnected{background:#f44336}"));
+  server.sendContent(F("@keyframes pulse{0%,100%{opacity:1}50%{opacity:.5}}"));
+  server.sendContent(F(".status-text{font-size:13px}.icon{font-size:1.8em;margin-bottom:10px}"));
+  server.sendContent(F(".flash{animation:flash .3s}@keyframes flash{0%,100%{background:#f8f9fa}50%{background:#e3f2fd}}"));
+  server.sendContent(F(".save-btn{margin-top:12px;padding:10px 20px;font-size:15px;background:#667eea;color:#fff;border:none;border-radius:8px;cursor:pointer}"));
+  server.sendContent(F(".save-btn:hover{background:#764ba2}.save-btn:disabled{background:#ccc;cursor:not-allowed}"));
+  server.sendContent(F(".modal{display:none;position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,.6);justify-content:center;align-items:center;z-index:1000}"));
+  server.sendContent(F(".modal.active{display:flex}"));
+  server.sendContent(F(".modal-content{background:#fff;padding:25px;border-radius:15px;max-width:360px;width:90%;max-height:80vh;overflow-y:auto}"));
+  server.sendContent(F(".modal-title{color:#333;margin:0 0 15px;font-size:1.2em}.wizard-step{display:none}.wizard-step.active{display:block}"));
+  server.sendContent(F(".desc-input{width:100%;padding:10px;font-size:15px;border:2px solid #ddd;border-radius:8px;box-sizing:border-box;margin-bottom:8px}"));
+  server.sendContent(F(".desc-input:focus{border-color:#667eea;outline:none}.char-count{font-size:11px;color:#888;text-align:right}"));
+  server.sendContent(F(".slot-list{text-align:left;margin:12px 0;max-height:280px;overflow-y:auto}"));
+  server.sendContent(F(".slot-item{display:flex;align-items:center;padding:10px;margin:6px 0;border:2px solid #eee;border-radius:8px;cursor:pointer}"));
+  server.sendContent(F(".slot-item:hover{border-color:#667eea;background:#f8f9ff}.slot-item.selected{border-color:#667eea;background:#e8eeff}"));
+  server.sendContent(F(".slot-number{width:26px;height:26px;background:#667eea;color:#fff;border-radius:50%;display:flex;align-items:center;justify-content:center;font-weight:700;margin-right:10px;font-size:13px}"));
+  server.sendContent(F(".slot-info{flex:1;overflow:hidden}.slot-status{font-size:13px;color:#4CAF50}.slot-status.occupied{color:#ff9800}"));
+  server.sendContent(F(".slot-desc{font-size:12px;color:#666;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}"));
+  server.sendContent(F(".btn-row{display:flex;gap:8px;margin-top:15px}"));
+  server.sendContent(F(".btn{flex:1;padding:10px;font-size:14px;border:none;border-radius:8px;cursor:pointer}"));
+  server.sendContent(F(".btn-primary{background:#667eea;color:#fff}.btn-primary:hover{background:#764ba2}"));
+  server.sendContent(F(".btn-secondary{background:#eee;color:#333}.btn-secondary:hover{background:#ddd}"));
+  server.sendContent(F(".btn-danger{background:#f44336;color:#fff}.btn-danger:hover{background:#d32f2f}"));
+  server.sendContent(F(".confirm-box{background:#fff3cd;border:1px solid #ffc107;border-radius:8px;padding:12px;margin:12px 0}"));
+  server.sendContent(F(".confirm-box p{margin:0 0 8px;color:#856404;font-size:14px}"));
+  server.sendContent(F(".result-msg{padding:12px;border-radius:8px;margin:12px 0;font-size:14px}"));
+  server.sendContent(F(".result-msg.success{background:#d4edda;color:#155724}.result-msg.error{background:#f8d7da;color:#721c24}"));
+  server.sendContent(F("</style></head><body>"));
+  server.sendContent(F("<nav class='navbar'><a class='nav-home' href='/'>&#127968; Inicio</a></nav>"));
 
-  server.send(200, "text/html", html);
+  // Main container
+  server.sendContent(F("<div class='container'><div class='icon'>&#128225;</div><h1>Receptor IR</h1>"));
+  server.sendContent(F("<div class='status'><div class='status-dot' id='statusDot'></div><span class='status-text' id='statusText'>Conectando...</span></div>"));
+  server.sendContent(F("<div class='ir-data' id='irData'><p class='no-signal'>Aguardando sinal IR...</p></div>"));
+  server.sendContent(F("<button class='save-btn' id='saveBtn' onclick='openWizard()' disabled>&#128190; Salvar Comando</button></div>"));
+
+  // Modal wizard
+  server.sendContent(F("<div class='modal' id='wizardModal'><div class='modal-content'>"));
+
+  // Step 1
+  server.sendContent(F("<div class='wizard-step active' id='step1'><h2 class='modal-title'>&#128221; Descricao</h2>"));
+  server.sendContent(F("<p>Digite uma descricao (max 32 chars):</p>"));
+  server.sendContent(F("<input type='text' class='desc-input' id='descInput' maxlength='32' placeholder='Ex: TV Ligar'>"));
+  server.sendContent(F("<p class='char-count'><span id='charCount'>0</span>/32</p><div class='btn-row'>"));
+  server.sendContent(F("<button class='btn btn-secondary' onclick='closeWizard()'>Cancelar</button>"));
+  server.sendContent(F("<button class='btn btn-primary' onclick='goToStep2()'>Proximo</button></div></div>"));
+
+  // Step 2
+  server.sendContent(F("<div class='wizard-step' id='step2'><h2 class='modal-title'>&#128203; Posicao</h2>"));
+  server.sendContent(F("<p>Selecione onde salvar:</p><div class='slot-list' id='slotList'></div><div class='btn-row'>"));
+  server.sendContent(F("<button class='btn btn-secondary' onclick='goToStep1()'>Voltar</button>"));
+  server.sendContent(F("<button class='btn btn-primary' id='selectSlotBtn' onclick='selectSlot()' disabled>Selecionar</button></div></div>"));
+
+  // Step 3
+  server.sendContent(F("<div class='wizard-step' id='step3'><h2 class='modal-title'>&#9888; Confirmar</h2>"));
+  server.sendContent(F("<div class='confirm-box'><p><strong>Atencao!</strong> Posicao ocupada:</p><p id='overwriteDesc'></p></div>"));
+  server.sendContent(F("<p>Deseja sobrescrever?</p><div class='btn-row'>"));
+  server.sendContent(F("<button class='btn btn-secondary' onclick='goToStep2()'>Voltar</button>"));
+  server.sendContent(F("<button class='btn btn-danger' onclick='confirmSave()'>Sobrescrever</button></div></div>"));
+
+  // Step 4
+  server.sendContent(F("<div class='wizard-step' id='step4'><h2 class='modal-title' id='resultTitle'>Resultado</h2>"));
+  server.sendContent(F("<div class='result-msg' id='resultMsg'></div><div class='btn-row'>"));
+  server.sendContent(F("<button class='btn btn-primary' onclick='closeWizard()'>Fechar</button></div></div>"));
+
+  server.sendContent(F("</div></div>"));
+
+  // JavaScript - polling
+  server.sendContent(F("<script>var currentIR=null,savedCommands=[],selectedSlot=-1,description='',lastTs=0;"));
+  server.sendContent(F("function poll(){fetch('/ir_last').then(function(r){return r.json()}).then(function(d){"));
+  server.sendContent(F("if(d.timestamp>0&&d.timestamp!==lastTs){lastTs=d.timestamp;currentIR=d;"));
+  server.sendContent(F("var el=document.getElementById('irData');"));
+  server.sendContent(F("el.innerHTML='<div class=\"ir-field\"><span class=\"ir-label\">Protocolo:</span><span class=\"ir-value\">'+d.protocol+'</span></div>';"));
+  server.sendContent(F("el.innerHTML+='<div class=\"ir-field\"><span class=\"ir-label\">Codigo:</span><span class=\"ir-value ir-code\">0x'+d.code+'</span></div>';"));
+  server.sendContent(F("el.innerHTML+='<div class=\"ir-field\"><span class=\"ir-label\">Bits:</span><span class=\"ir-value\">'+d.bits+'</span></div>';"));
+  server.sendContent(F("el.classList.remove('flash');void el.offsetWidth;el.classList.add('flash');"));
+  server.sendContent(F("document.getElementById('saveBtn').disabled=false}"));
+  server.sendContent(F("document.getElementById('statusDot').className='status-dot connected';"));
+  server.sendContent(F("document.getElementById('statusText').innerText='Aguardando sinais IR...';"));
+  server.sendContent(F("}).catch(function(){document.getElementById('statusDot').className='status-dot disconnected';"));
+  server.sendContent(F("document.getElementById('statusText').innerText='Erro de conexao...'})}"));
+
+  server.sendContent(F("document.addEventListener('DOMContentLoaded',function(){"));
+  server.sendContent(F("document.getElementById('descInput').addEventListener('input',function(){"));
+  server.sendContent(F("document.getElementById('charCount').innerText=this.value.length})});"));
+
+  server.sendContent(F("function openWizard(){if(!currentIR)return;selectedSlot=-1;description='';"));
+  server.sendContent(F("document.getElementById('descInput').value='';document.getElementById('charCount').innerText='0';"));
+  server.sendContent(F("showStep(1);document.getElementById('wizardModal').classList.add('active');loadSavedCommands()}"));
+  server.sendContent(F("function closeWizard(){document.getElementById('wizardModal').classList.remove('active')}"));
+  server.sendContent(F("function showStep(s){document.querySelectorAll('.wizard-step').forEach(function(e){e.classList.remove('active')});"));
+  server.sendContent(F("document.getElementById('step'+s).classList.add('active')}"));
+  server.sendContent(F("function goToStep1(){showStep(1)}"));
+  server.sendContent(F("function goToStep2(){description=document.getElementById('descInput').value.trim();"));
+  server.sendContent(F("if(!description){alert('Digite uma descricao');return}renderSlotList();showStep(2)}"));
+
+  server.sendContent(F("function loadSavedCommands(){fetch('/ir_commands').then(function(r){return r.json()}).then(function(d){"));
+  server.sendContent(F("savedCommands=d.commands||[]}).catch(function(){savedCommands=[]})}"));
+
+  server.sendContent(F("function renderSlotList(){var l=document.getElementById('slotList');l.innerHTML='';"));
+  server.sendContent(F("for(var i=0;i<10;i++){var c=savedCommands[i],o=c&&c!==null,d=document.createElement('div');"));
+  server.sendContent(F("d.className='slot-item'+(selectedSlot===i?' selected':'');"));
+  server.sendContent(F("d.onclick=(function(x){return function(){selectSlotItem(x)}})(i);"));
+  server.sendContent(F("d.innerHTML='<div class=\"slot-number\">'+(i+1)+'</div><div class=\"slot-info\">';"));
+  server.sendContent(F("if(o){d.innerHTML+='<div class=\"slot-status occupied\">Ocupado</div>';"));
+  server.sendContent(F("d.innerHTML+='<div class=\"slot-desc\">'+(c.description||'Sem desc')+'</div>'}"));
+  server.sendContent(F("else{d.innerHTML+='<div class=\"slot-status\">Vazio</div><div class=\"slot-desc\">Disponivel</div>'}"));
+  server.sendContent(F("d.innerHTML+='</div>';l.appendChild(d)}}"));
+
+  server.sendContent(F("function selectSlotItem(x){selectedSlot=x;document.querySelectorAll('.slot-item').forEach(function(e,i){"));
+  server.sendContent(F("e.classList.toggle('selected',i===x)});document.getElementById('selectSlotBtn').disabled=false}"));
+  server.sendContent(F("function selectSlot(){if(selectedSlot<0)return;var c=savedCommands[selectedSlot];"));
+  server.sendContent(F("if(c&&c!==null){document.getElementById('overwriteDesc').innerText='\"'+(c.description||'Sem desc')+'\"';showStep(3)}else{confirmSave()}}"));
+
+  server.sendContent(F("function confirmSave(){var b='slot='+selectedSlot+'&protocol='+encodeURIComponent(currentIR.protocol);"));
+  server.sendContent(F("b+='&code='+encodeURIComponent(currentIR.code)+'&bits='+currentIR.bits+'&description='+encodeURIComponent(description);"));
+  server.sendContent(F("fetch('/ir_commands',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:b})"));
+  server.sendContent(F(".then(function(r){return r.json()}).then(function(d){"));
+  server.sendContent(F("if(d.success){document.getElementById('resultTitle').innerHTML='&#10004; Sucesso!';"));
+  server.sendContent(F("document.getElementById('resultMsg').className='result-msg success';"));
+  server.sendContent(F("document.getElementById('resultMsg').innerText='Salvo na posicao '+(selectedSlot+1);loadSavedCommands()}"));
+  server.sendContent(F("else{document.getElementById('resultTitle').innerHTML='&#10008; Erro';"));
+  server.sendContent(F("document.getElementById('resultMsg').className='result-msg error';"));
+  server.sendContent(F("document.getElementById('resultMsg').innerText=d.error||'Erro'}showStep(4)})"));
+  server.sendContent(F(".catch(function(e){document.getElementById('resultTitle').innerHTML='&#10008; Erro';"));
+  server.sendContent(F("document.getElementById('resultMsg').className='result-msg error';"));
+  server.sendContent(F("document.getElementById('resultMsg').innerText='Erro: '+e;showStep(4)})}"));
+
+  server.sendContent(F("setInterval(poll,500);poll();</script></body></html>"));
+
+  server.sendContent("");  // End chunked response
+}
+
+// Handle IR commands API endpoint
+void handleIRCommands() {
+  if (server.method() == HTTP_GET) {
+    // Return list of all saved IR commands
+    server.send(200, "application/json", getIRCommandsJSON());
+  } else if (server.method() == HTTP_POST) {
+    // Save IR command to a slot
+    if (!server.hasArg("slot") || !server.hasArg("protocol") ||
+        !server.hasArg("code") || !server.hasArg("bits") ||
+        !server.hasArg("description")) {
+      server.send(400, "application/json", "{\"error\":\"Missing parameters\"}");
+      return;
+    }
+
+    int slot = server.arg("slot").toInt();
+    String protocol = server.arg("protocol");
+    String code = server.arg("code");
+    int bits = server.arg("bits").toInt();
+    String description = server.arg("description");
+
+    if (slot < 0 || slot >= MAX_IR_COMMANDS) {
+      server.send(400, "application/json", "{\"error\":\"Invalid slot (0-9)\"}");
+      return;
+    }
+
+    if (description.length() > MAX_DESCRIPTION_LENGTH) {
+      description = description.substring(0, MAX_DESCRIPTION_LENGTH);
+    }
+
+    if (saveIRCommand(slot, protocol, code, bits, description)) {
+      server.send(200, "application/json", "{\"success\":true,\"slot\":" + String(slot) + "}");
+    } else {
+      server.send(500, "application/json", "{\"error\":\"Failed to save command\"}");
+    }
+  }
 }
 
 void handleNotFound() {
@@ -747,12 +1099,33 @@ void setup(void) {
   pinMode(PIN_RED, OUTPUT);
   pinMode(PIN_GREEN, OUTPUT);
   pinMode(PIN_BLUE, OUTPUT);
+  // Initialize IR receiver pin as input
+  pinMode(PIN_IR_RECV, INPUT);
+  irReceiver.enableIRIn();
+  Serial.println("IR receiver started");
+
+  // Initialize IR emitter
+  pinMode(PIN_IR_SEND, OUTPUT);
+  irSender.begin();
+  Serial.println("IR emitter started on D6");
 
   // setup initial text message
   curMessage[0] = newMessage[0] = '\0';
   strcpy(curMessage, "Desafie-se!");
 
   Serial.begin(115200);
+
+  // Initialize LittleFS for IR commands storage
+  if (!LittleFS.begin()) {
+    Serial.println("LittleFS mount failed! Formatting...");
+    LittleFS.format();
+    if (!LittleFS.begin()) {
+      Serial.println("LittleFS mount failed after format!");
+    }
+  } else {
+    Serial.println("LittleFS mounted successfully");
+  }
+
   WiFi.mode(WIFI_STA);
   WiFi.begin(ssid, password);
 
@@ -772,8 +1145,8 @@ void setup(void) {
   if (MDNS.begin("esp8266")) { Serial.println("MDNS responder started"); }
 
   server.on("/", handleRoot);
-  server.on("/ac_control", HTTP_GET, handleACControl);
-  server.on("/ac_control", HTTP_POST, handleACControl);
+  server.on("/ir_control", HTTP_GET, handleIRControl);
+  server.on("/ir_control", HTTP_POST, handleIRControl);
   server.on("/pick_color", HTTP_GET, handlePickColor);
   server.on("/pick_color", HTTP_POST, handlePickColor);
   server.on("/show_text", HTTP_GET, handleShowText);
@@ -781,9 +1154,14 @@ void setup(void) {
   server.on("/set_delay", HTTP_GET, handleSetDelay);
   server.on("/set_delay", HTTP_POST, handleSetDelay);
   server.on("/ir_receiver", HTTP_GET, handleIRReceiverPage);
-
+  server.on("/ir_last", HTTP_GET, handleIRLastData);
+  server.on("/ir_commands", HTTP_GET, handleIRCommands);
+  server.on("/ir_commands", HTTP_POST, handleIRCommands);
+  Serial.println("create INLINE...");
   server.on("/inline", []() {
+    Serial.println("INLINE...");
     server.send(200, "text/plain", "this works as well");
+    Serial.println("INLINE...");
   });
 
   server.on("/gif", []() {
@@ -811,28 +1189,16 @@ void setup(void) {
   mx.setShiftDataInCallback(scrollDataSource);
   mx.setShiftDataOutCallback(scrollDataSink);
 
-  // Initialize IR receiver pin as input
-  pinMode(PIN_IR_RECV, INPUT);
-  irReceiver.enableIRIn();
-  Serial.println("IR receiver started");
-
-  // Initialize IR emitter
-  irSender.begin();
-  Serial.println("IR emitter started on D6");
-
-  // Initialize WebSocket server
-  webSocket.begin();
-  Serial.println("WebSocket server started on port 81");
-
   server.begin();
   Serial.println("HTTP server started");
 }
 
 void loop(void) {
   server.handleClient();
-  webSocket.loop();
   MDNS.update();
   scrollText();
   updateJetColorAnimation();
   handleIRReceiver();
+  printWiFiStatus();
+  checkWiFiReconnect();
 }
