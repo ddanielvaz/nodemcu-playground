@@ -2,6 +2,7 @@
 #include <WiFiClient.h>
 #include <ESP8266WebServer.h>
 #include <ESP8266mDNS.h>
+#include <WebSocketsServer.h>
 #include <MD_MAX72xx.h>
 #include <IRremoteESP8266.h>
 #include <IRrecv.h>
@@ -55,6 +56,8 @@ const char* password = STAPSK;
 
 // Web server
 ESP8266WebServer server(80);
+// WebSocket server for IR receiver (port 81)
+WebSocketsServer webSocket(81);
 // SPI hardware interface
 MD_MAX72XX mx = MD_MAX72XX(HARDWARE_TYPE, CS_PIN, MAX_DEVICES);
 // Infrared receiver
@@ -68,6 +71,7 @@ String lastIRProtocol = "";
 String lastIRCode = "";
 uint16_t lastIRBits = 0;
 unsigned long lastIRTimestamp = 0;
+bool hasReceivedIR = false;  // Flag to indicate at least one IR command was received
 
 // IR commands storage file path
 const char* IR_COMMANDS_FILE = "/ir_commands.json";
@@ -339,6 +343,7 @@ void handleIRReceiver() {
     lastIRCode = resultToHexidecimal(&irResults);
     lastIRBits = irResults.bits;
     lastIRTimestamp = millis();
+    hasReceivedIR = true;  // Mark that we have valid IR data
 
     Serial.println("========== IR Signal Received ==========");
     Serial.print("Protocol: ");
@@ -352,22 +357,41 @@ void handleIRReceiver() {
     Serial.println("=========================================");
     Serial.println();
 
+    // Broadcast to all connected WebSocket clients
+    broadcastIRData();
+
     irReceiver.resume();  // Prepare to receive next signal
   }
 }
 
-// HTTP endpoint to get last IR data (for polling)
-void handleIRLastData() {
-  String json;
-  if (lastIRTimestamp > 0) {
-    json = "{\"protocol\":\"" + lastIRProtocol + "\",";
-    json += "\"code\":\"" + lastIRCode + "\",";
-    json += "\"bits\":" + String(lastIRBits) + ",";
-    json += "\"timestamp\":" + String(lastIRTimestamp) + "}";
-  } else {
-    json = "{\"protocol\":null,\"code\":null,\"bits\":0,\"timestamp\":0}";
+// Broadcast IR data to all connected WebSocket clients (safe: checks flag first)
+void broadcastIRData() {
+  if (!hasReceivedIR) return;  // Only broadcast if we have valid IR data
+
+  String json = "{\"protocol\":\"" + lastIRProtocol + "\",";
+  json += "\"code\":\"" + lastIRCode + "\",";
+  json += "\"bits\":" + String(lastIRBits) + ",";
+  json += "\"timestamp\":" + String(lastIRTimestamp) + "}";
+  webSocket.broadcastTXT(json);
+}
+
+// WebSocket event handler for IR receiver
+void webSocketEvent(uint8_t num, WStype_t type, uint8_t * payload, size_t length) {
+  switch(type) {
+    case WStype_DISCONNECTED:
+      Serial.printf("[WS] Client %u disconnected\n", num);
+      break;
+    case WStype_CONNECTED:
+      Serial.printf("[WS] Client %u connected\n", num);
+      // Send current IR data to newly connected client (if available)
+      broadcastIRData();
+      break;
+    case WStype_TEXT:
+      // Client sent text (not used, but could be extended)
+      break;
+    default:
+      break;
   }
-  server.send(200, "application/json", json);
 }
 
 // Transmits an infrared code using the specified protocol
@@ -595,63 +619,55 @@ void handleIRControl() {
 
 void handleRoot() {
   digitalWrite(LED_BUILTIN, 1);
-  String html = "<!DOCTYPE html><html><head>";
-  html += "<meta charset='UTF-8'>";
-  html += "<meta name='viewport' content='width=device-width, initial-scale=1'>";
-  html += "<title>ESP8266 - Painel de Controle</title>";
-  html += "<style>";
-  html += "body { font-family: Arial, sans-serif; margin: 0; padding: 20px; background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); min-height: 100vh; }";
-  html += ".container { max-width: 600px; margin: 0 auto; }";
-  html += "h1 { color: white; text-align: center; text-shadow: 2px 2px 4px rgba(0,0,0,0.3); }";
-  html += ".subtitle { color: rgba(255,255,255,0.8); text-align: center; margin-bottom: 30px; }";
-  html += ".card { background: white; border-radius: 10px; padding: 20px; margin-bottom: 15px; box-shadow: 0 4px 15px rgba(0,0,0,0.2); transition: transform 0.2s; }";
-  html += ".card:hover { transform: translateY(-3px); }";
-  html += ".card a { text-decoration: none; color: #333; display: block; }";
-  html += ".card h2 { margin: 0 0 10px 0; color: #667eea; font-size: 1.3em; }";
-  html += ".card p { margin: 0; color: #666; line-height: 1.5; }";
-  html += ".icon { font-size: 1.5em; margin-right: 10px; }";
-  html += "</style></head><body>";
-  html += "<div class='container'>";
-  html += "<h1>ESP8266 NodeMCU</h1>";
-  html += "<p class='subtitle'>Painel de Controle</p>";
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, F("text/html"), "");
 
-  html += "<div class='card'><a href='/ir_control'>";
-  html += "<h2><span class='icon'>&#128225;</span>Controle IR</h2>";
-  html += "<p>Envie comandos infravermelhos salvos. Gerencie seus controles remotos de forma simples.</p>";
-  html += "</a></div>";
+  server.sendContent(F("<!DOCTYPE html><html><head><meta charset='UTF-8'>"));
+  server.sendContent(F("<meta name='viewport' content='width=device-width, initial-scale=1'>"));
+  server.sendContent(F("<title>ESP8266 - Painel de Controle</title><style>"));
+  server.sendContent(F("body{font-family:Arial,sans-serif;margin:0;padding:20px;background:linear-gradient(135deg,#667eea 0%,#764ba2 100%);min-height:100vh}"));
+  server.sendContent(F(".container{max-width:600px;margin:0 auto}"));
+  server.sendContent(F("h1{color:#fff;text-align:center;text-shadow:2px 2px 4px rgba(0,0,0,.3)}"));
+  server.sendContent(F(".subtitle{color:rgba(255,255,255,.8);text-align:center;margin-bottom:30px}"));
+  server.sendContent(F(".card{background:#fff;border-radius:10px;padding:20px;margin-bottom:15px;box-shadow:0 4px 15px rgba(0,0,0,.2);transition:transform .2s}"));
+  server.sendContent(F(".card:hover{transform:translateY(-3px)}"));
+  server.sendContent(F(".card a{text-decoration:none;color:#333;display:block}"));
+  server.sendContent(F(".card h2{margin:0 0 10px 0;color:#667eea;font-size:1.3em}"));
+  server.sendContent(F(".card p{margin:0;color:#666;line-height:1.5}"));
+  server.sendContent(F(".icon{font-size:1.5em;margin-right:10px}"));
+  server.sendContent(F("</style></head><body><div class='container'>"));
+  server.sendContent(F("<h1>ESP8266 NodeMCU</h1><p class='subtitle'>Painel de Controle</p>"));
 
-  html += "<div class='card'><a href='/pick_color'>";
-  html += "<h2><span class='icon'>&#127912;</span>Controle LED RGB</h2>";
-  html += "<p>Controle o LED RGB com dois modos: cor fixa (escolha qualquer cor) ou Jet Colormap (animacao automatica de cores do azul ao vermelho). Ajuste a velocidade da animacao.</p>";
-  html += "</a></div>";
+  server.sendContent(F("<div class='card'><a href='/ir_control'>"));
+  server.sendContent(F("<h2><span class='icon'>&#128225;</span>Controle IR</h2>"));
+  server.sendContent(F("<p>Envie comandos infravermelhos salvos. Gerencie seus controles remotos de forma simples.</p></a></div>"));
 
-  html += "<div class='card'><a href='/show_text'>";
-  html += "<h2><span class='icon'>&#128221;</span>Exibir Texto</h2>";
-  html += "<p>Digite um texto para ser exibido na matriz de LEDs. O texto sera mostrado em rolagem na tela.</p>";
-  html += "</a></div>";
+  server.sendContent(F("<div class='card'><a href='/pick_color'>"));
+  server.sendContent(F("<h2><span class='icon'>&#127912;</span>Controle LED RGB</h2>"));
+  server.sendContent(F("<p>Controle o LED RGB com dois modos: cor fixa (escolha qualquer cor) ou Jet Colormap (animacao automatica de cores do azul ao vermelho). Ajuste a velocidade da animacao.</p></a></div>"));
 
-  html += "<div class='card'><a href='/set_delay'>";
-  html += "<h2><span class='icon'>&#9201;</span>Velocidade da Rolagem</h2>";
-  html += "<p>Ajuste a velocidade de rolagem do texto na matriz de LEDs. Valores menores resultam em rolagem mais rapida.</p>";
-  html += "</a></div>";
+  server.sendContent(F("<div class='card'><a href='/show_text'>"));
+  server.sendContent(F("<h2><span class='icon'>&#128221;</span>Exibir Texto</h2>"));
+  server.sendContent(F("<p>Digite um texto para ser exibido na matriz de LEDs. O texto sera mostrado em rolagem na tela.</p></a></div>"));
 
-  html += "<div class='card'><a href='/gif'>";
-  html += "<h2><span class='icon'>&#127912;</span>Imagem GIF</h2>";
-  html += "<p>Exibe uma imagem GIF com cores aleatorias. Cada acesso gera uma nova combinacao de cores.</p>";
-  html += "</a></div>";
+  server.sendContent(F("<div class='card'><a href='/set_delay'>"));
+  server.sendContent(F("<h2><span class='icon'>&#9201;</span>Velocidade da Rolagem</h2>"));
+  server.sendContent(F("<p>Ajuste a velocidade de rolagem do texto na matriz de LEDs. Valores menores resultam em rolagem mais rapida.</p></a></div>"));
 
-  html += "<div class='card'><a href='/ir_receiver'>";
-  html += "<h2><span class='icon'>&#128225;</span>Receptor IR</h2>";
-  html += "<p>Visualize o ultimo comando infravermelho recebido. Util para identificar codigos de controles remotos.</p>";
-  html += "</a></div>";
+  server.sendContent(F("<div class='card'><a href='/gif'>"));
+  server.sendContent(F("<h2><span class='icon'>&#127912;</span>Imagem GIF</h2>"));
+  server.sendContent(F("<p>Exibe uma imagem GIF com cores aleatorias. Cada acesso gera uma nova combinacao de cores.</p></a></div>"));
 
-  html += "<div class='card'><a href='/inline'>";
-  html += "<h2><span class='icon'>&#128269;</span>Teste Inline</h2>";
-  html += "<p>Endpoint de teste simples que retorna uma mensagem de texto. Util para verificar se o servidor esta funcionando.</p>";
-  html += "</a></div>";
+  server.sendContent(F("<div class='card'><a href='/ir_receiver'>"));
+  server.sendContent(F("<h2><span class='icon'>&#128225;</span>Receptor IR</h2>"));
+  server.sendContent(F("<p>Visualize o ultimo comando infravermelho recebido. Util para identificar codigos de controles remotos.</p></a></div>"));
 
-  html += "</div></body></html>";
-  server.send(200, "text/html", html);
+  server.sendContent(F("<div class='card'><a href='/inline'>"));
+  server.sendContent(F("<h2><span class='icon'>&#128269;</span>Teste Inline</h2>"));
+  server.sendContent(F("<p>Endpoint de teste simples que retorna uma mensagem de texto. Util para verificar se o servidor esta funcionando.</p></a></div>"));
+
+  server.sendContent(F("</div></body></html>"));
+  server.sendContent("");
   digitalWrite(LED_BUILTIN, 0);
 }
 
@@ -697,92 +713,85 @@ void handlePickColor() {
       server.send(400, "text/plain", "Parametro ausente");
     }
   } else {
-    // Serve the color picker HTML page
-    String html = "<!DOCTYPE html><html><head>";
-    html += "<meta charset='UTF-8'>";
-    html += "<meta name='viewport' content='width=device-width, initial-scale=1'>";
-    html += "<title>Controle LED RGB</title>";
-    html += "<style>";
-    html += "body { font-family: Arial, sans-serif; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; padding-top: 60px; background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); box-sizing: border-box; }";
-    html += ".navbar { position: fixed; top: 0; left: 0; right: 0; height: 50px; background: rgba(255,255,255,.95); box-shadow: 0 2px 10px rgba(0,0,0,.1); display: flex; align-items: center; padding: 0 20px; z-index: 100; }";
-    html += ".nav-home { display: flex; align-items: center; text-decoration: none; color: #667eea; font-weight: 700; font-size: 15px; gap: 6px; } .nav-home:hover { color: #764ba2; }";
-    html += ".container { text-align: center; background: white; padding: 30px; border-radius: 15px; box-shadow: 0 4px 20px rgba(0,0,0,0.2); max-width: 400px; width: 90%; }";
-    html += "h1 { color: #333; margin-bottom: 25px; }";
-    html += ".mode-selector { display: flex; justify-content: center; gap: 10px; margin-bottom: 25px; }";
-    html += ".mode-btn { padding: 12px 25px; font-size: 16px; border: 2px solid #667eea; background: white; color: #667eea; border-radius: 25px; cursor: pointer; transition: all 0.3s; }";
-    html += ".mode-btn.active { background: #667eea; color: white; }";
-    html += ".mode-btn:hover { background: #764ba2; color: white; border-color: #764ba2; }";
-    html += ".panel { display: none; padding: 20px; border: 1px solid #eee; border-radius: 10px; margin-bottom: 20px; }";
-    html += ".panel.active { display: block; }";
-    html += "input[type='color'] { width: 120px; height: 120px; border: none; cursor: pointer; border-radius: 10px; }";
-    html += "input[type='range'] { width: 100%; margin: 15px 0; }";
-    html += ".speed-label { font-size: 14px; color: #666; }";
-    html += ".jet-preview { height: 30px; border-radius: 5px; background: linear-gradient(to right, #0000ff, #00ffff, #00ff00, #ffff00, #ff0000); margin: 15px 0; }";
-    html += "button.send-btn { margin-top: 15px; padding: 15px 40px; font-size: 18px; background: #4CAF50; color: white; border: none; border-radius: 8px; cursor: pointer; transition: background 0.3s; }";
-    html += "button.send-btn:hover { background: #45a049; }";
-    html += "#result { margin-top: 15px; font-size: 16px; color: #666; min-height: 24px; }";
-    html += ".current-mode { font-size: 14px; color: #888; margin-bottom: 20px; }";
-    html += "</style></head><body>";
-    html += "<nav class='navbar'><a class='nav-home' href='/'>&#127968; Inicio</a></nav>";
-    html += "<div class='container'>";
-    html += "<h1>Controle LED RGB</h1>";
-    html += "<p class='current-mode'>Modo atual: <strong id='currentMode'>" + String(ledMode == 0 ? "Cor Fixa" : "Jet Colormap") + "</strong></p>";
+    // Serve the color picker HTML page using chunked response
+    server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+    server.send(200, F("text/html"), "");
+
+    server.sendContent(F("<!DOCTYPE html><html><head><meta charset='UTF-8'>"));
+    server.sendContent(F("<meta name='viewport' content='width=device-width, initial-scale=1'>"));
+    server.sendContent(F("<title>Controle LED RGB</title><style>"));
+    server.sendContent(F("body{font-family:Arial,sans-serif;display:flex;justify-content:center;align-items:center;min-height:100vh;margin:0;padding-top:60px;background:linear-gradient(135deg,#667eea 0%,#764ba2 100%);box-sizing:border-box}"));
+    server.sendContent(F(".navbar{position:fixed;top:0;left:0;right:0;height:50px;background:rgba(255,255,255,.95);box-shadow:0 2px 10px rgba(0,0,0,.1);display:flex;align-items:center;padding:0 20px;z-index:100}"));
+    server.sendContent(F(".nav-home{display:flex;align-items:center;text-decoration:none;color:#667eea;font-weight:700;font-size:15px;gap:6px}.nav-home:hover{color:#764ba2}"));
+    server.sendContent(F(".container{text-align:center;background:#fff;padding:30px;border-radius:15px;box-shadow:0 4px 20px rgba(0,0,0,.2);max-width:400px;width:90%}"));
+    server.sendContent(F("h1{color:#333;margin-bottom:25px}"));
+    server.sendContent(F(".mode-selector{display:flex;justify-content:center;gap:10px;margin-bottom:25px}"));
+    server.sendContent(F(".mode-btn{padding:12px 25px;font-size:16px;border:2px solid #667eea;background:#fff;color:#667eea;border-radius:25px;cursor:pointer;transition:all .3s}"));
+    server.sendContent(F(".mode-btn.active{background:#667eea;color:#fff}"));
+    server.sendContent(F(".mode-btn:hover{background:#764ba2;color:#fff;border-color:#764ba2}"));
+    server.sendContent(F(".panel{display:none;padding:20px;border:1px solid #eee;border-radius:10px;margin-bottom:20px}"));
+    server.sendContent(F(".panel.active{display:block}"));
+    server.sendContent(F("input[type='color']{width:120px;height:120px;border:none;cursor:pointer;border-radius:10px}"));
+    server.sendContent(F("input[type='range']{width:100%;margin:15px 0}"));
+    server.sendContent(F(".speed-label{font-size:14px;color:#666}"));
+    server.sendContent(F(".jet-preview{height:30px;border-radius:5px;background:linear-gradient(to right,#00f,#0ff,#0f0,#ff0,#f00);margin:15px 0}"));
+    server.sendContent(F("button.send-btn{margin-top:15px;padding:15px 40px;font-size:18px;background:#4CAF50;color:#fff;border:none;border-radius:8px;cursor:pointer;transition:background .3s}"));
+    server.sendContent(F("button.send-btn:hover{background:#45a049}"));
+    server.sendContent(F("#result{margin-top:15px;font-size:16px;color:#666;min-height:24px}"));
+    server.sendContent(F(".current-mode{font-size:14px;color:#888;margin-bottom:20px}"));
+    server.sendContent(F("</style></head><body>"));
+    server.sendContent(F("<nav class='navbar'><a class='nav-home' href='/'>&#127968; Inicio</a></nav>"));
+    server.sendContent(F("<div class='container'><h1>Controle LED RGB</h1>"));
+    server.sendContent(F("<p class='current-mode'>Modo atual: <strong id='currentMode'>"));
+    server.sendContent(ledMode == 0 ? F("Cor Fixa") : F("Jet Colormap"));
+    server.sendContent(F("</strong></p>"));
 
     // Mode selector buttons
-    html += "<div class='mode-selector'>";
-    html += "<button class='mode-btn" + String(ledMode == 0 ? " active" : "") + "' id='btnFixed' onclick='selectMode(\"fixed\")'>Cor Fixa</button>";
-    html += "<button class='mode-btn" + String(ledMode == 1 ? " active" : "") + "' id='btnJet' onclick='selectMode(\"jet\")'>Jet Colormap</button>";
-    html += "</div>";
+    server.sendContent(F("<div class='mode-selector'>"));
+    server.sendContent(F("<button class='mode-btn"));
+    if (ledMode == 0) server.sendContent(F(" active"));
+    server.sendContent(F("' id='btnFixed' onclick='selectMode(\"fixed\")'>Cor Fixa</button>"));
+    server.sendContent(F("<button class='mode-btn"));
+    if (ledMode == 1) server.sendContent(F(" active"));
+    server.sendContent(F("' id='btnJet' onclick='selectMode(\"jet\")'>Jet Colormap</button></div>"));
 
     // Fixed color panel
-    html += "<div class='panel" + String(ledMode == 0 ? " active" : "") + "' id='panelFixed'>";
-    html += "<p>Escolha uma cor para o LED:</p>";
-    html += "<input type='color' id='colorPicker' value='#ff0000'>";
-    html += "</div>";
+    server.sendContent(F("<div class='panel"));
+    if (ledMode == 0) server.sendContent(F(" active"));
+    server.sendContent(F("' id='panelFixed'><p>Escolha uma cor para o LED:</p>"));
+    server.sendContent(F("<input type='color' id='colorPicker' value='#ff0000'></div>"));
 
     // Jet colormap panel
-    html += "<div class='panel" + String(ledMode == 1 ? " active" : "") + "' id='panelJet'>";
-    html += "<p>Animacao de cores estilo Jet Colormap</p>";
-    html += "<div class='jet-preview'></div>";
-    html += "<p class='speed-label'>Velocidade: <span id='speedValue'>" + String(jetAnimationSpeed) + "</span> ms</p>";
-    html += "<input type='range' id='speedSlider' min='10' max='500' value='" + String(jetAnimationSpeed) + "' oninput='updateSpeedLabel()'>";
-    html += "<p class='speed-label'>Rapido &lt;---&gt; Lento</p>";
-    html += "</div>";
+    server.sendContent(F("<div class='panel"));
+    if (ledMode == 1) server.sendContent(F(" active"));
+    server.sendContent(F("' id='panelJet'><p>Animacao de cores estilo Jet Colormap</p>"));
+    server.sendContent(F("<div class='jet-preview'></div><p class='speed-label'>Velocidade: <span id='speedValue'>"));
+    server.sendContent(String(jetAnimationSpeed));
+    server.sendContent(F("</span> ms</p><input type='range' id='speedSlider' min='10' max='500' value='"));
+    server.sendContent(String(jetAnimationSpeed));
+    server.sendContent(F("' oninput='updateSpeedLabel()'>"));
+    server.sendContent(F("<p class='speed-label'>Rapido &lt;---&gt; Lento</p></div>"));
 
-    html += "<button class='send-btn' onclick='sendSettings()'>Aplicar</button>";
-    html += "<p id='result'></p>";
-    html += "</div>";
+    server.sendContent(F("<button class='send-btn' onclick='sendSettings()'>Aplicar</button>"));
+    server.sendContent(F("<p id='result'></p></div>"));
 
     // JavaScript
-    html += "<script>";
-    html += "var currentMode = '" + String(ledMode == 0 ? "fixed" : "jet") + "';";
-    html += "function selectMode(mode) {";
-    html += "  currentMode = mode;";
-    html += "  document.getElementById('btnFixed').classList.toggle('active', mode === 'fixed');";
-    html += "  document.getElementById('btnJet').classList.toggle('active', mode === 'jet');";
-    html += "  document.getElementById('panelFixed').classList.toggle('active', mode === 'fixed');";
-    html += "  document.getElementById('panelJet').classList.toggle('active', mode === 'jet');";
-    html += "}";
-    html += "function updateSpeedLabel() {";
-    html += "  document.getElementById('speedValue').innerText = document.getElementById('speedSlider').value;";
-    html += "}";
-    html += "function sendSettings() {";
-    html += "  var body = 'mode=' + currentMode;";
-    html += "  if (currentMode === 'fixed') {";
-    html += "    body += '&color=' + encodeURIComponent(document.getElementById('colorPicker').value);";
-    html += "  } else {";
-    html += "    body += '&speed=' + document.getElementById('speedSlider').value;";
-    html += "  }";
-    html += "  fetch('/pick_color', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: body })";
-    html += "  .then(response => response.text())";
-    html += "  .then(data => {";
-    html += "    document.getElementById('result').innerText = data;";
-    html += "    document.getElementById('currentMode').innerText = currentMode === 'fixed' ? 'Cor Fixa' : 'Jet Colormap';";
-    html += "  })";
-    html += "  .catch(error => { document.getElementById('result').innerText = 'Erro: ' + error; });";
-    html += "}";
-    html += "</script></body></html>";
-    server.send(200, "text/html", html);
+    server.sendContent(F("<script>var currentMode='"));
+    server.sendContent(ledMode == 0 ? F("fixed") : F("jet"));
+    server.sendContent(F("';function selectMode(m){currentMode=m;"));
+    server.sendContent(F("document.getElementById('btnFixed').classList.toggle('active',m==='fixed');"));
+    server.sendContent(F("document.getElementById('btnJet').classList.toggle('active',m==='jet');"));
+    server.sendContent(F("document.getElementById('panelFixed').classList.toggle('active',m==='fixed');"));
+    server.sendContent(F("document.getElementById('panelJet').classList.toggle('active',m==='jet')}"));
+    server.sendContent(F("function updateSpeedLabel(){document.getElementById('speedValue').innerText=document.getElementById('speedSlider').value}"));
+    server.sendContent(F("function sendSettings(){var b='mode='+currentMode;"));
+    server.sendContent(F("if(currentMode==='fixed'){b+='&color='+encodeURIComponent(document.getElementById('colorPicker').value)}"));
+    server.sendContent(F("else{b+='&speed='+document.getElementById('speedSlider').value}"));
+    server.sendContent(F("fetch('/pick_color',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:b})"));
+    server.sendContent(F(".then(function(r){return r.text()}).then(function(d){document.getElementById('result').innerText=d;"));
+    server.sendContent(F("document.getElementById('currentMode').innerText=currentMode==='fixed'?'Cor Fixa':'Jet Colormap'})"));
+    server.sendContent(F(".catch(function(e){document.getElementById('result').innerText='Erro: '+e})}</script></body></html>"));
+    server.sendContent("");
   }
 }
 
@@ -799,37 +808,33 @@ void handleShowText() {
       server.send(400, "text/plain", "Missing text parameter");
     }
   } else {
-    String html = "<!DOCTYPE html><html><head>";
-    html += "<meta name='viewport' content='width=device-width, initial-scale=1'>";
-    html += "<title>Show Text</title>";
-    html += "<style>";
-    html += "body { font-family: Arial, sans-serif; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; padding-top: 60px; background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); box-sizing: border-box; }";
-    html += ".navbar { position: fixed; top: 0; left: 0; right: 0; height: 50px; background: rgba(255,255,255,.95); box-shadow: 0 2px 10px rgba(0,0,0,.1); display: flex; align-items: center; padding: 0 20px; z-index: 100; }";
-    html += ".nav-home { display: flex; align-items: center; text-decoration: none; color: #667eea; font-weight: 700; font-size: 15px; gap: 6px; } .nav-home:hover { color: #764ba2; }";
-    html += ".container { text-align: center; background: white; padding: 30px; border-radius: 15px; box-shadow: 0 4px 20px rgba(0,0,0,0.2); }";
-    html += "h1 { color: #333; }";
-    html += "input[type='text'] { width: 250px; padding: 10px; font-size: 16px; border: 1px solid #ccc; border-radius: 5px; }";
-    html += "button { margin-top: 20px; padding: 15px 30px; font-size: 18px; background: #4CAF50; color: white; border: none; border-radius: 5px; cursor: pointer; }";
-    html += "button:hover { background: #45a049; }";
-    html += "#result { margin-top: 15px; font-size: 16px; color: #666; }";
-    html += "</style></head><body>";
-    html += "<nav class='navbar'><a class='nav-home' href='/'>&#127968; Inicio</a></nav>";
-    html += "<div class='container'>";
-    html += "<h1>Show Text</h1>";
-    html += "<input type='text' id='textInput' placeholder='Enter text...'>";
-    html += "<br><button onclick='sendText()'>Send Text</button>";
-    html += "<p id='result'></p>";
-    html += "</div>";
-    html += "<script>";
-    html += "function sendText() {";
-    html += "  var text = document.getElementById('textInput').value;";
-    html += "  fetch('/show_text', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'text=' + encodeURIComponent(text) })";
-    html += "  .then(response => response.text())";
-    html += "  .then(data => { document.getElementById('result').innerText = data; })";
-    html += "  .catch(error => { document.getElementById('result').innerText = 'Error: ' + error; });";
-    html += "}";
-    html += "</script></body></html>";
-    server.send(200, "text/html", html);
+    // Serve the show text HTML page using chunked response
+    server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+    server.send(200, F("text/html"), "");
+
+    server.sendContent(F("<!DOCTYPE html><html><head><meta charset='UTF-8'>"));
+    server.sendContent(F("<meta name='viewport' content='width=device-width, initial-scale=1'>"));
+    server.sendContent(F("<title>Show Text</title><style>"));
+    server.sendContent(F("body{font-family:Arial,sans-serif;display:flex;justify-content:center;align-items:center;min-height:100vh;margin:0;padding-top:60px;background:linear-gradient(135deg,#667eea 0%,#764ba2 100%);box-sizing:border-box}"));
+    server.sendContent(F(".navbar{position:fixed;top:0;left:0;right:0;height:50px;background:rgba(255,255,255,.95);box-shadow:0 2px 10px rgba(0,0,0,.1);display:flex;align-items:center;padding:0 20px;z-index:100}"));
+    server.sendContent(F(".nav-home{display:flex;align-items:center;text-decoration:none;color:#667eea;font-weight:700;font-size:15px;gap:6px}.nav-home:hover{color:#764ba2}"));
+    server.sendContent(F(".container{text-align:center;background:#fff;padding:30px;border-radius:15px;box-shadow:0 4px 20px rgba(0,0,0,.2)}"));
+    server.sendContent(F("h1{color:#333}"));
+    server.sendContent(F("input[type='text']{width:250px;padding:10px;font-size:16px;border:1px solid #ccc;border-radius:5px}"));
+    server.sendContent(F("button{margin-top:20px;padding:15px 30px;font-size:18px;background:#4CAF50;color:#fff;border:none;border-radius:5px;cursor:pointer}"));
+    server.sendContent(F("button:hover{background:#45a049}"));
+    server.sendContent(F("#result{margin-top:15px;font-size:16px;color:#666}"));
+    server.sendContent(F("</style></head><body>"));
+    server.sendContent(F("<nav class='navbar'><a class='nav-home' href='/'>&#127968; Inicio</a></nav>"));
+    server.sendContent(F("<div class='container'><h1>Show Text</h1>"));
+    server.sendContent(F("<input type='text' id='textInput' placeholder='Enter text...'>"));
+    server.sendContent(F("<br><button onclick='sendText()'>Send Text</button>"));
+    server.sendContent(F("<p id='result'></p></div>"));
+    server.sendContent(F("<script>function sendText(){var t=document.getElementById('textInput').value;"));
+    server.sendContent(F("fetch('/show_text',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'text='+encodeURIComponent(t)})"));
+    server.sendContent(F(".then(function(r){return r.text()}).then(function(d){document.getElementById('result').innerText=d})"));
+    server.sendContent(F(".catch(function(e){document.getElementById('result').innerText='Error: '+e})}</script></body></html>"));
+    server.sendContent("");
   }
 }
 
@@ -847,39 +852,38 @@ void handleSetDelay() {
       server.send(400, "text/plain", "Missing delay parameter");
     }
   } else {
-    String html = "<!DOCTYPE html><html><head>";
-    html += "<meta name='viewport' content='width=device-width, initial-scale=1'>";
-    html += "<title>Set Scroll Delay</title>";
-    html += "<style>";
-    html += "body { font-family: Arial, sans-serif; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; padding-top: 60px; background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); box-sizing: border-box; }";
-    html += ".navbar { position: fixed; top: 0; left: 0; right: 0; height: 50px; background: rgba(255,255,255,.95); box-shadow: 0 2px 10px rgba(0,0,0,.1); display: flex; align-items: center; padding: 0 20px; z-index: 100; }";
-    html += ".nav-home { display: flex; align-items: center; text-decoration: none; color: #667eea; font-weight: 700; font-size: 15px; gap: 6px; } .nav-home:hover { color: #764ba2; }";
-    html += ".container { text-align: center; background: white; padding: 30px; border-radius: 15px; box-shadow: 0 4px 20px rgba(0,0,0,0.2); }";
-    html += "h1 { color: #333; }";
-    html += "input[type='number'] { width: 150px; padding: 10px; font-size: 16px; border: 1px solid #ccc; border-radius: 5px; text-align: center; }";
-    html += "button { margin-top: 20px; padding: 15px 30px; font-size: 18px; background: #4CAF50; color: white; border: none; border-radius: 5px; cursor: pointer; }";
-    html += "button:hover { background: #45a049; }";
-    html += "#result { margin-top: 15px; font-size: 16px; color: #666; }";
-    html += ".current { margin-bottom: 20px; font-size: 14px; color: #888; }";
-    html += "</style></head><body>";
-    html += "<nav class='navbar'><a class='nav-home' href='/'>&#127968; Inicio</a></nav>";
-    html += "<div class='container'>";
-    html += "<h1>Set Scroll Delay</h1>";
-    html += "<p class='current'>Current delay: " + String(scrollDelay) + " ms</p>";
-    html += "<input type='number' id='delayInput' min='1' max='1000' value='" + String(scrollDelay) + "' placeholder='1-1000 ms'>";
-    html += "<br><button onclick='sendDelay()'>Set Delay</button>";
-    html += "<p id='result'></p>";
-    html += "</div>";
-    html += "<script>";
-    html += "function sendDelay() {";
-    html += "  var delay = document.getElementById('delayInput').value;";
-    html += "  fetch('/set_delay', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'delay=' + encodeURIComponent(delay) })";
-    html += "  .then(response => response.text())";
-    html += "  .then(data => { document.getElementById('result').innerText = data; })";
-    html += "  .catch(error => { document.getElementById('result').innerText = 'Error: ' + error; });";
-    html += "}";
-    html += "</script></body></html>";
-    server.send(200, "text/html", html);
+    // Serve the set delay HTML page using chunked response
+    server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+    server.send(200, F("text/html"), "");
+
+    server.sendContent(F("<!DOCTYPE html><html><head><meta charset='UTF-8'>"));
+    server.sendContent(F("<meta name='viewport' content='width=device-width, initial-scale=1'>"));
+    server.sendContent(F("<title>Set Scroll Delay</title><style>"));
+    server.sendContent(F("body{font-family:Arial,sans-serif;display:flex;justify-content:center;align-items:center;min-height:100vh;margin:0;padding-top:60px;background:linear-gradient(135deg,#667eea 0%,#764ba2 100%);box-sizing:border-box}"));
+    server.sendContent(F(".navbar{position:fixed;top:0;left:0;right:0;height:50px;background:rgba(255,255,255,.95);box-shadow:0 2px 10px rgba(0,0,0,.1);display:flex;align-items:center;padding:0 20px;z-index:100}"));
+    server.sendContent(F(".nav-home{display:flex;align-items:center;text-decoration:none;color:#667eea;font-weight:700;font-size:15px;gap:6px}.nav-home:hover{color:#764ba2}"));
+    server.sendContent(F(".container{text-align:center;background:#fff;padding:30px;border-radius:15px;box-shadow:0 4px 20px rgba(0,0,0,.2)}"));
+    server.sendContent(F("h1{color:#333}"));
+    server.sendContent(F("input[type='number']{width:150px;padding:10px;font-size:16px;border:1px solid #ccc;border-radius:5px;text-align:center}"));
+    server.sendContent(F("button{margin-top:20px;padding:15px 30px;font-size:18px;background:#4CAF50;color:#fff;border:none;border-radius:5px;cursor:pointer}"));
+    server.sendContent(F("button:hover{background:#45a049}"));
+    server.sendContent(F("#result{margin-top:15px;font-size:16px;color:#666}"));
+    server.sendContent(F(".current{margin-bottom:20px;font-size:14px;color:#888}"));
+    server.sendContent(F("</style></head><body>"));
+    server.sendContent(F("<nav class='navbar'><a class='nav-home' href='/'>&#127968; Inicio</a></nav>"));
+    server.sendContent(F("<div class='container'><h1>Set Scroll Delay</h1>"));
+    server.sendContent(F("<p class='current'>Current delay: "));
+    server.sendContent(String(scrollDelay));
+    server.sendContent(F(" ms</p><input type='number' id='delayInput' min='1' max='1000' value='"));
+    server.sendContent(String(scrollDelay));
+    server.sendContent(F("' placeholder='1-1000 ms'>"));
+    server.sendContent(F("<br><button onclick='sendDelay()'>Set Delay</button>"));
+    server.sendContent(F("<p id='result'></p></div>"));
+    server.sendContent(F("<script>function sendDelay(){var d=document.getElementById('delayInput').value;"));
+    server.sendContent(F("fetch('/set_delay',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'delay='+encodeURIComponent(d)})"));
+    server.sendContent(F(".then(function(r){return r.text()}).then(function(d){document.getElementById('result').innerText=d})"));
+    server.sendContent(F(".catch(function(e){document.getElementById('result').innerText='Error: '+e})}</script></body></html>"));
+    server.sendContent("");
   }
 }
 
@@ -887,7 +891,7 @@ void handleIRReceiverPage() {
   // Serve the IR receiver HTML page with WebSocket and save wizard
   // Using chunked response to avoid RAM exhaustion
   server.setContentLength(CONTENT_LENGTH_UNKNOWN);
-  server.send(200, "text/html", "");
+  server.send(200, F("text/html"), "");
 
   // Send HTML in chunks using F() macro to keep strings in flash
   server.sendContent(F("<!DOCTYPE html><html><head><meta charset='UTF-8'>"));
@@ -973,20 +977,22 @@ void handleIRReceiverPage() {
 
   server.sendContent(F("</div></div>"));
 
-  // JavaScript - polling
-  server.sendContent(F("<script>var currentIR=null,savedCommands=[],selectedSlot=-1,description='',lastTs=0;"));
-  server.sendContent(F("function poll(){fetch('/ir_last').then(function(r){return r.json()}).then(function(d){"));
+  // JavaScript - WebSocket
+  server.sendContent(F("<script>var currentIR=null,savedCommands=[],selectedSlot=-1,description='',lastTs=0,ws=null;"));
+  server.sendContent(F("function connectWS(){var h=window.location.hostname;ws=new WebSocket('ws://'+h+':81/');"));
+  server.sendContent(F("ws.onopen=function(){document.getElementById('statusDot').className='status-dot connected';"));
+  server.sendContent(F("document.getElementById('statusText').innerText='Aguardando sinais IR...'};"));
+  server.sendContent(F("ws.onclose=function(){document.getElementById('statusDot').className='status-dot disconnected';"));
+  server.sendContent(F("document.getElementById('statusText').innerText='Desconectado';setTimeout(connectWS,2000)};"));
+  server.sendContent(F("ws.onerror=function(){ws.close()};"));
+  server.sendContent(F("ws.onmessage=function(e){var d=JSON.parse(e.data);"));
   server.sendContent(F("if(d.timestamp>0&&d.timestamp!==lastTs){lastTs=d.timestamp;currentIR=d;"));
   server.sendContent(F("var el=document.getElementById('irData');"));
   server.sendContent(F("el.innerHTML='<div class=\"ir-field\"><span class=\"ir-label\">Protocolo:</span><span class=\"ir-value\">'+d.protocol+'</span></div>';"));
   server.sendContent(F("el.innerHTML+='<div class=\"ir-field\"><span class=\"ir-label\">Codigo:</span><span class=\"ir-value ir-code\">0x'+d.code+'</span></div>';"));
   server.sendContent(F("el.innerHTML+='<div class=\"ir-field\"><span class=\"ir-label\">Bits:</span><span class=\"ir-value\">'+d.bits+'</span></div>';"));
   server.sendContent(F("el.classList.remove('flash');void el.offsetWidth;el.classList.add('flash');"));
-  server.sendContent(F("document.getElementById('saveBtn').disabled=false}"));
-  server.sendContent(F("document.getElementById('statusDot').className='status-dot connected';"));
-  server.sendContent(F("document.getElementById('statusText').innerText='Aguardando sinais IR...';"));
-  server.sendContent(F("}).catch(function(){document.getElementById('statusDot').className='status-dot disconnected';"));
-  server.sendContent(F("document.getElementById('statusText').innerText='Erro de conexao...'})}"));
+  server.sendContent(F("document.getElementById('saveBtn').disabled=false}}};"));
 
   server.sendContent(F("document.addEventListener('DOMContentLoaded',function(){"));
   server.sendContent(F("document.getElementById('descInput').addEventListener('input',function(){"));
@@ -1034,7 +1040,7 @@ void handleIRReceiverPage() {
   server.sendContent(F("document.getElementById('resultMsg').className='result-msg error';"));
   server.sendContent(F("document.getElementById('resultMsg').innerText='Erro: '+e;showStep(4)})}"));
 
-  server.sendContent(F("setInterval(poll,500);poll();</script></body></html>"));
+  server.sendContent(F("connectWS();</script></body></html>"));
 
   server.sendContent("");  // End chunked response
 }
@@ -1154,14 +1160,10 @@ void setup(void) {
   server.on("/set_delay", HTTP_GET, handleSetDelay);
   server.on("/set_delay", HTTP_POST, handleSetDelay);
   server.on("/ir_receiver", HTTP_GET, handleIRReceiverPage);
-  server.on("/ir_last", HTTP_GET, handleIRLastData);
   server.on("/ir_commands", HTTP_GET, handleIRCommands);
   server.on("/ir_commands", HTTP_POST, handleIRCommands);
-  Serial.println("create INLINE...");
   server.on("/inline", []() {
-    Serial.println("INLINE...");
     server.send(200, "text/plain", "this works as well");
-    Serial.println("INLINE...");
   });
 
   server.on("/gif", []() {
@@ -1191,10 +1193,16 @@ void setup(void) {
 
   server.begin();
   Serial.println("HTTP server started");
+
+  // Start WebSocket server for IR receiver
+  webSocket.begin();
+  webSocket.onEvent(webSocketEvent);
+  Serial.println("WebSocket server started on port 81");
 }
 
 void loop(void) {
   server.handleClient();
+  webSocket.loop();
   MDNS.update();
   scrollText();
   updateJetColorAnimation();
