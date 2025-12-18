@@ -21,8 +21,10 @@ Required board: ESP8266 boards package (`esp8266:esp8266`)
 - ESP8266WiFi (built-in with ESP8266 core)
 - ESP8266WebServer (built-in with ESP8266 core)
 - ESP8266mDNS (built-in with ESP8266 core)
+- LittleFS (built-in with ESP8266 core)
 - MD_MAX72xx (LED matrix driver)
 - IRremoteESP8266 (infrared TX/RX)
+- ArduinoJson (JSON parsing for IR commands storage)
 
 ## Architecture
 
@@ -35,12 +37,17 @@ Single-file Arduino sketch (`HelloServer.ino`) implementing a web-controlled IoT
 
 **Web server endpoints (port 80, mDNS: esp8266.local):**
 - `/` - Control panel with links to all features
-- `/ac_control` - LG air conditioner IR control (GET=UI, POST=action)
+- `/ir_control` - Send saved IR commands (GET=UI, POST=send from slot)
 - `/pick_color` - RGB LED control with fixed color or jet colormap animation modes
 - `/show_text` - Scrolling text display on LED matrix
 - `/set_delay` - Adjust scroll speed (1-1000ms)
+- `/ir_receiver` - IR receiver page with polling updates and save wizard
+- `/ir_commands` - IR commands storage API (GET=list, POST=save to slot 0-9)
 - `/gif` - Random-colored GIF generator
 - `/inline` - Simple test endpoint
+
+**LittleFS storage:**
+- `/ir_commands.json` - Stores up to 10 IR commands with descriptions (max 32 chars)
 
 **Main loop functions:**
 - `scrollText()` - State machine for LED matrix text scrolling
