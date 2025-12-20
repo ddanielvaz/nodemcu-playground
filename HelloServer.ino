@@ -10,11 +10,15 @@
 #include <IRutils.h>
 #include <LittleFS.h>
 #include <ArduinoJson.h>
+#include <VL53L0X.h>
+#include <Wire.h>
 
 #ifndef STASSID
 #define STASSID "Davi"
 #define STAPSK "81880282"
 #endif
+
+#define DNS_NAME "esp8266"
 
 // Define the number of devices we have in the chain and the hardware interface
 #define HARDWARE_TYPE MD_MAX72XX::FC16_HW
@@ -35,15 +39,15 @@ char newMessage[MESG_SIZE];
 bool newMessageAvailable = false;
 
 // RGB LED pin aliases (D0=Green, D1=Red, D2=Blue)
-const uint8_t PIN_GREEN = D0;
-const uint8_t PIN_RED = D1;
-const uint8_t PIN_BLUE = D2;
+const uint8_t PIN_GREEN = D1;
+const uint8_t PIN_RED = D2;
+// const uint8_t PIN_BLUE = D3;
 
 // Infrared receiver pin
-const uint8_t PIN_IR_RECV = D4;
+const uint8_t PIN_IR_RECV = D6;
 
 // Infrared emitter pin
-const uint8_t PIN_IR_SEND = D6;
+const uint8_t PIN_IR_SEND = D0;
 
 // LED mode: 0 = fixed color, 1 = jet colormap animation
 uint8_t ledMode = 0;
@@ -77,6 +81,71 @@ bool hasReceivedIR = false;  // Flag to indicate at least one IR command was rec
 const char* IR_COMMANDS_FILE = "/ir_commands.json";
 const uint8_t MAX_IR_COMMANDS = 10;
 const uint8_t MAX_DESCRIPTION_LENGTH = 32;
+
+// VL53L0X Time-of-Flight sensor
+VL53L0X distanceSensor;
+uint16_t lastDistance = 0;  // Last measured distance in mm
+bool distanceSensorReady = false;
+bool distanceSensorError = false;
+const uint32_t DISTANCE_READ_INTERVAL = 100;  // Read every 100ms
+
+// Initializes VL53L0X Time-of-Flight distance sensor via I2C
+// I2C pins: SDA=D3(GPIO0), SCL=D4(GPIO2) on ESP8266
+void initVL53LXX() {
+  Wire.begin(D3, D4);  // SDA on D3, SCL on D4
+  delay(100);
+
+  if (!distanceSensor.init()) {
+    Serial.println("Failed to detect and initialize VL53L0X!");
+    distanceSensorReady = false;
+    distanceSensorError = true;
+    return;
+  }
+
+  distanceSensor.setTimeout(500);
+  distanceSensorReady = true;
+  distanceSensorError = false;
+  Serial.println("VL53L0X sensor initialized successfully");
+}
+
+// Non-blocking async distance measurement (call from loop)
+// Reads sensor every DISTANCE_READ_INTERVAL milliseconds and broadcasts via WebSocket
+void updateDistanceMeasurement() {
+  static uint32_t lastReadTime = 0;
+
+  if (!distanceSensorReady) return;
+
+  // Check if it's time to read
+  if (millis() - lastReadTime >= DISTANCE_READ_INTERVAL) {
+    lastReadTime = millis();
+
+    // Read distance from sensor
+    uint16_t distance = distanceSensor.readRangeSingleMillimeters();
+
+    // Check for timeout or error
+    if (distanceSensor.timeoutOccurred()) {
+      distanceSensorError = true;
+      Serial.println("VL53L0X timeout!");
+    } else {
+      distanceSensorError = false;
+      lastDistance = distance;
+    }
+
+    // Broadcast distance data to all connected WebSocket clients
+    broadcastDistanceData();
+  }
+}
+
+// Broadcast distance data to all connected WebSocket clients
+void broadcastDistanceData() {
+  String json = "{\"type\":\"distance\",";
+  json += "\"mm\":" + String(lastDistance) + ",";
+  json += "\"cm\":" + String(lastDistance / 10.0) + ",";
+  json += "\"ready\":" + String(distanceSensorReady ? "true" : "false") + ",";
+  json += "\"error\":" + String(distanceSensorError ? "true" : "false") + ",";
+  json += "\"timestamp\":" + String(millis()) + "}";
+  webSocket.broadcastTXT(json);
+}
 
 void scrollDataSink(uint8_t dev, MD_MAX72XX::transformType_t t, uint8_t col)
 // Callback function for data that is being scrolled off the display
@@ -156,7 +225,7 @@ void scrollText(void)
 void setRgbColor(uint8_t red, uint8_t green, uint8_t blue) {
   analogWrite(PIN_RED, red);
   analogWrite(PIN_GREEN, green);
-  analogWrite(PIN_BLUE, blue);
+  // analogWrite(PIN_BLUE, blue);
 }
 
 // Parses a hex color string "#RRGGBB" into red, green, blue values (0-255)
@@ -296,7 +365,7 @@ void checkWiFiReconnect() {
       Serial.print("IP address: ");
       Serial.println(WiFi.localIP());
       // Restart mDNS after reconnection
-      MDNS.begin("esp8266");
+      MDNS.begin(DNS_NAME);
     }
     wasConnected = true;
     reconnectAttempts = 0;
@@ -661,6 +730,10 @@ void handleRoot() {
   server.sendContent(F("<div class='card'><a href='/ir_receiver'>"));
   server.sendContent(F("<h2><span class='icon'>&#128225;</span>Receptor IR</h2>"));
   server.sendContent(F("<p>Visualize o ultimo comando infravermelho recebido. Util para identificar codigos de controles remotos.</p></a></div>"));
+
+  server.sendContent(F("<div class='card'><a href='/distance'>"));
+  server.sendContent(F("<h2><span class='icon'>📏</span>Sensor de Distancia</h2>"));
+  server.sendContent(F("<p>Visualize as medidas do sensor VL53L0X em tempo real. WebSocket para atualizacoes rapidas sem polling.</p></a></div>"));
 
   server.sendContent(F("<div class='card'><a href='/inline'>"));
   server.sendContent(F("<h2><span class='icon'>&#128269;</span>Teste Inline</h2>"));
@@ -1097,29 +1170,96 @@ void handleNotFound() {
   digitalWrite(LED_BUILTIN, 0);
 }
 
-void setup(void) {
-  pinMode(LED_BUILTIN, OUTPUT);
-  digitalWrite(LED_BUILTIN, 0);
+// Handles distance sensor display page with WebSocket client
+void handleDistance() {
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, F("text/html"), "");
 
+  server.sendContent(F("<!DOCTYPE html><html><head><meta charset='UTF-8'>"));
+  server.sendContent(F("<meta name='viewport' content='style=device-width, initial-scale=1'>"));
+  server.sendContent(F("<title>Sensor de Distância</title><style>"));
+  server.sendContent(F("body{font-family:Arial,sans-serif;display:flex;justify-content:center;align-items:center;min-height:100vh;margin:0;padding-top:60px;background:linear-gradient(135deg,#667eea 0%,#764ba2 100%);box-sizing:border-box}"));
+  server.sendContent(F(".navbar{position:fixed;top:0;left:0;right:0;height:50px;background:rgba(255,255,255,.95);box-shadow:0 2px 10px rgba(0,0,0,.1);display:flex;align-items:center;padding:0 20px;z-index:100}"));
+  server.sendContent(F(".nav-home{display:flex;align-items:center;text-decoration:none;color:#667eea;font-weight:700;font-size:15px;gap:6px}.nav-home:hover{color:#764ba2}"));
+  server.sendContent(F(".container{text-align:center;background:#fff;padding:40px;border-radius:15px;box-shadow:0 4px 20px rgba(0,0,0,.2);max-width:400px;width:90%}"));
+  server.sendContent(F(".icon{font-size:3em;margin-bottom:20px}h1{color:#333;margin-bottom:10px;font-size:1.6em}"));
+  server.sendContent(F(".status{display:flex;align-items:center;justify-content:center;gap:8px;margin-bottom:20px}"));
+  server.sendContent(F(".status-dot{width:12px;height:12px;border-radius:50%;background:#ccc}"));
+  server.sendContent(F(".status-dot.ready{background:#4CAF50;animation:pulse 1.5s infinite}"));
+  server.sendContent(F(".status-dot.error{background:#f44336}.status-text{font-size:14px;color:#666}"));
+  server.sendContent(F("@keyframes pulse{0%,100%{opacity:1}50%{opacity:.5}}"));
+  server.sendContent(F(".distance-box{background:linear-gradient(135deg,#667eea 0%,#764ba2 100%);color:#fff;padding:30px;border-radius:12px;margin:20px 0;min-height:120px;display:flex;flex-direction:column;justify-content:center}"));
+  server.sendContent(F(".distance-label{font-size:14px;opacity:.9;margin-bottom:10px}.distance-value{font-size:56px;font-weight:700;line-height:1}"));
+  server.sendContent(F(".distance-unit{font-size:16px;margin-top:5px;opacity:.9}.distance-cm{font-size:18px;margin-top:15px;opacity:.85}"));
+  server.sendContent(F(".sensor-info{background:#f8f9fa;padding:15px;border-radius:8px;margin:15px 0;font-size:13px;color:#666;text-align:left}"));
+  server.sendContent(F(".info-row{display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid #eee}"));
+  server.sendContent(F(".info-row:last-child{border-bottom:none}.info-label{font-weight:600}.info-value{color:#333;font-family:monospace}"));
+  server.sendContent(F(".ws-status{font-size:12px;color:#999;margin-top:15px}"));
+  server.sendContent(F("</style></head><body>"));
+  server.sendContent(F("<nav class='navbar'><a class='nav-home' href='/'>&#127968; Inicio</a></nav>"));
+
+  server.sendContent(F("<div class='container'><div class='icon'>📏</div><h1>Sensor de Distância</h1>"));
+  server.sendContent(F("<div class='status'><div class='status-dot' id='statusDot'></div><span class='status-text' id='statusText'>Conectando...</span></div>"));
+  server.sendContent(F("<div class='distance-box' id='distanceBox'><div class='distance-label'>Aguardando dados...</div></div>"));
+  server.sendContent(F("<div class='sensor-info'>"));
+  server.sendContent(F("<div class='info-row'><span class='info-label'>Tipo de Sensor:</span><span class='info-value'>VL53L0X</span></div>"));
+  server.sendContent(F("<div class='info-row'><span class='info-label'>Intervalo de Leitura:</span><span class='info-value'>100 ms</span></div>"));
+  server.sendContent(F("<div class='info-row'><span class='info-label'>Conexão:</span><span class='info-value' id='connStatus'>Desconectado</span></div>"));
+  server.sendContent(F("</div><p class='ws-status'>Atualizações em tempo real via WebSocket</p></div>"));
+
+  server.sendContent(F("<script>"));
+  server.sendContent(F("var ws=null,lastUpdate=0;"));
+  server.sendContent(F("function connectWS(){var h=window.location.hostname;"));
+  server.sendContent(F("ws=new WebSocket('ws://'+h+':81/');"));
+  server.sendContent(F("ws.onopen=function(){"));
+  server.sendContent(F("document.getElementById('statusDot').className='status-dot ready';"));
+  server.sendContent(F("document.getElementById('statusText').innerText='Conectado';"));
+  server.sendContent(F("document.getElementById('connStatus').innerText='Conectado'};"));
+  server.sendContent(F("ws.onclose=function(){"));
+  server.sendContent(F("document.getElementById('statusDot').className='status-dot';"));
+  server.sendContent(F("document.getElementById('statusText').innerText='Desconectado';"));
+  server.sendContent(F("document.getElementById('connStatus').innerText='Desconectado';"));
+  server.sendContent(F("setTimeout(connectWS,2000)};"));
+  server.sendContent(F("ws.onerror=function(){ws.close()};"));
+  server.sendContent(F("ws.onmessage=function(e){"));
+  server.sendContent(F("try{var d=JSON.parse(e.data);"));
+  server.sendContent(F("if(d.type==='distance'){"));
+  server.sendContent(F("lastUpdate=Date.now();"));
+  server.sendContent(F("var box=document.getElementById('distanceBox');"));
+  server.sendContent(F("box.innerHTML='<div class=\"distance-label\">Distância Atual</div>';"));
+  server.sendContent(F("box.innerHTML+='<div class=\"distance-value\">'+d.mm+'</div>';"));
+  server.sendContent(F("box.innerHTML+='<div class=\"distance-unit\">mm</div>';"));
+  server.sendContent(F("box.innerHTML+='<div class=\"distance-cm\">'+d.cm.toFixed(1)+' cm</div>';"));
+  server.sendContent(F("if(!d.ready){box.style.background='#f8d7da';box.style.color='#721c24'}"));
+  server.sendContent(F("else if(d.error){box.style.background='#fff3cd';box.style.color='#856404'}"));
+  server.sendContent(F("else{box.style.background='linear-gradient(135deg,#667eea 0%,#764ba2 100%)';box.style.color='#fff'}}}"));
+  server.sendContent(F("catch(e){console.log('Parse error:',e)}}};"));
+  server.sendContent(F("window.addEventListener('load',connectWS);"));
+  server.sendContent(F("</script></body></html>"));
+  server.sendContent("");
+}
+
+void setup(void) {
+  Serial.begin(115200);
   // Initialize RGB LED pins as output
   pinMode(PIN_RED, OUTPUT);
   pinMode(PIN_GREEN, OUTPUT);
-  pinMode(PIN_BLUE, OUTPUT);
+  // pinMode(PIN_BLUE, OUTPUT);
   // Initialize IR receiver pin as input
   pinMode(PIN_IR_RECV, INPUT);
   irReceiver.enableIRIn();
   Serial.println("IR receiver started");
 
   // Initialize IR emitter
-  pinMode(PIN_IR_SEND, OUTPUT);
   irSender.begin();
-  Serial.println("IR emitter started on D6");
+  Serial.println("IR emitter started on D6 (GPIO12)");
+
+  // Initialize VL53L0X Time-of-Flight distance sensor
+  initVL53LXX();
 
   // setup initial text message
   curMessage[0] = newMessage[0] = '\0';
   strcpy(curMessage, "Desafie-se!");
-
-  Serial.begin(115200);
 
   // Initialize LittleFS for IR commands storage
   if (!LittleFS.begin()) {
@@ -1148,7 +1288,7 @@ void setup(void) {
   Serial.print("IP address: ");
   Serial.println(WiFi.localIP());
 
-  if (MDNS.begin("esp8266")) { Serial.println("MDNS responder started"); }
+  if (MDNS.begin(DNS_NAME)) { Serial.println("MDNS responder started"); }
 
   server.on("/", handleRoot);
   server.on("/ir_control", HTTP_GET, handleIRControl);
@@ -1162,6 +1302,7 @@ void setup(void) {
   server.on("/ir_receiver", HTTP_GET, handleIRReceiverPage);
   server.on("/ir_commands", HTTP_GET, handleIRCommands);
   server.on("/ir_commands", HTTP_POST, handleIRCommands);
+  server.on("/distance", HTTP_GET, handleDistance);
   server.on("/inline", []() {
     server.send(200, "text/plain", "this works as well");
   });
@@ -1207,6 +1348,7 @@ void loop(void) {
   scrollText();
   updateJetColorAnimation();
   handleIRReceiver();
+  updateDistanceMeasurement();  // Read distance sensor and broadcast via WebSocket
   printWiFiStatus();
   checkWiFiReconnect();
 }
